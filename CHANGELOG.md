@@ -10,15 +10,18 @@ manage the devices on your network.
 
 ### Features
 
-- **Network scan** of a subnet or an IP range, without administrator rights, using TCP, the ARP table, reverse DNS and UPnP.
+- **Network scan** of a subnet or an IP range, without administrator rights, using TCP, the ARP
+  table, reverse DNS, mDNS and UPnP.
 - **Device identification**: internet routers, Proxmox, Raspberry Pi, NAS, firewalls, smart home
   devices and more, with the clue each result is based on.
-- **Homelab and AI services**: recognizes software such as Jellyfin, Portainer, Home Assistant,
-  Ollama, Open WebUI, vLLM and ComfyUI on about 90 common ports.
+- **Homelab and AI services**: checks more than 270 common ports and lists every service of a device,
+  such as Jellyfin, Home Assistant, Ollama, Open WebUI, Paperclip, OpenClaw and Hermes Agent.
+- **Exact hardware over SSH**: reads the model of boards such as Radxa, Orange Pi or Raspberry Pi.
+- **Copy** any value of a device, its full record or a command result with one click.
 - **Port scan** of a single device across all 65,535 TCP ports, with progress and a stop button.
 - **Persistent inventory** that follows a device by MAC address when its IP changes.
-- **Device control**: SSH commands (key or password, with host fingerprint approval), SNMP v2c, Wake-on-LAN and HTTP APIs. SNMP and HTTP writes ask
-  for confirmation.
+- **Device control**: SSH commands (key or password, with host fingerprint approval), SNMP v2c,
+  Wake-on-LAN and HTTP APIs. SNMP and HTTP writes ask for confirmation.
 - **Settings** for appearance, scan timeout, extra ports and default SSH user.
 - **Update check** against GitHub releases, on demand or at startup.
 - **Configuration backup** over SSH for Cisco, MikroTik, Junos and OpenWrt (command line).

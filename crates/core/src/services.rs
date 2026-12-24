@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::catalog::{APPS, CATALOG};
 use Web::{Http, Https, No};
 
 /// Protocole web attendu. Les ports `No` ne reçoivent jamais de requête HTTP : une imprimante,
@@ -20,7 +21,7 @@ pub struct Service {
     pub web: Web,
 }
 
-const fn s(port: u16, name: &'static str, web: Web) -> Service {
+pub(crate) const fn s(port: u16, name: &'static str, web: Web) -> Service {
     Service { port, name, web }
 }
 
@@ -32,7 +33,7 @@ pub const SERVICES: &[Service] = &[
     s(8006, "Proxmox VE", Https),
     s(8007, "Proxmox Backup Server", Https),
     s(8123, "Home Assistant", Http),
-    s(8080, "HTTP", Http),
+    s(8080, "HTTP, Open WebUI, LocalAI…", Http),
     s(8443, "HTTPS", Https),
     s(5001, "Synology DSM", Https),
     s(5000, "Synology DSM, Frigate, AirPlay", Http),
@@ -79,19 +80,20 @@ pub const SERVICES: &[Service] = &[
     // Homelab : administration, supervision, développement
     s(81, "Nginx Proxy Manager", Http),
     s(2375, "API Docker", No),
-    s(3000, "Grafana, Gitea, AdGuard Home, Open WebUI", Http),
+    s(3000, "Grafana, Gitea, Open WebUI, AutoGPT…", Http),
     s(3001, "Uptime Kuma, AnythingLLM", Http),
     s(6443, "API Kubernetes", No),
     s(7575, "Homarr", Http),
     s(8081, "HTTP", Http),
-    s(8088, "HTTP", Http),
+    s(8088, "HTTP, QwenPaw", Http),
     s(8090, "Beszel", Http),
     s(8200, "HashiCorp Vault", Http),
     s(8384, "Syncthing", Http),
     s(9000, "Portainer, MinIO, Authentik", Http),
     s(9001, "MinIO", Http),
-    s(9090, "Prometheus, Cockpit", Http),
+    s(9090, "Prometheus, Cockpit, InvokeAI", Http),
     s(9443, "Portainer", Https),
+    s(9999, "UGREEN NAS (UGOS)", Http),
     s(10000, "Webmin", Https),
     s(19999, "Netdata", Http),
     s(51821, "wg-easy (WireGuard)", Http),
@@ -107,19 +109,20 @@ pub const SERVICES: &[Service] = &[
     s(27017, "MongoDB", No),
     // Modèles et agents IA
     s(1234, "LM Studio", Http),
-    s(3080, "LibreChat", Http),
+    s(3100, "Paperclip, Loki", Http),
+    s(3080, "LibreChat, DeepSeek Harness", Http),
     s(4000, "LiteLLM", Http),
     s(4096, "OpenCode", Http),
     s(5678, "n8n", Http),
     s(6006, "TensorBoard", Http),
     s(6333, "Qdrant", Http),
     s(7860, "Gradio, Stable Diffusion, Langflow", Http),
-    s(8000, "vLLM, ChromaDB", Http),
+    s(8000, "vLLM, OpenHands, ChromaDB", Http),
     s(8188, "ComfyUI", Http),
     s(8265, "Ray", Http),
     s(8283, "Letta", Http),
     s(8501, "Streamlit", Http),
-    s(8888, "Jupyter", Http),
+    s(8888, "Jupyter, SearXNG, Hindsight", Http),
     s(11434, "Ollama", Http),
     s(18789, "OpenClaw", Http),
     s(19530, "Milvus", No),
@@ -147,12 +150,32 @@ const OTHER_NAMES: &[(u16, &str)] = &[
     (8883, "MQTT"),
 ];
 
+/// Services testés par le scan réseau, les plus courants d'abord.
+pub fn all() -> impl Iterator<Item = &'static Service> {
+    SERVICES.iter().chain(CATALOG)
+}
+
+/// Application du catalogue dont le nom forme une partie entière du titre (« Homebox | Accueil »).
+pub fn app_in_title(title: &str) -> Option<&'static str> {
+    let plain = |text: &str| -> String {
+        let kept = text.chars().filter(|c| c.is_alphanumeric());
+        kept.flat_map(char::to_lowercase).collect()
+    };
+    let parts: Vec<_> = [title]
+        .into_iter()
+        .chain(title.split(['|', '·', '•', '–', '—', ':']))
+        .chain(title.split(" - "))
+        .map(plain)
+        .collect();
+    APPS.iter().find(|app| parts.contains(&plain(app))).copied()
+}
+
 pub fn default_ports() -> Vec<u16> {
-    SERVICES.iter().map(|s| s.port).collect()
+    all().map(|s| s.port).collect()
 }
 
 pub fn name(port: u16) -> &'static str {
-    let known = SERVICES.iter().find(|s| s.port == port).map(|s| s.name);
+    let known = all().find(|s| s.port == port).map(|s| s.name);
     known
         .or(OTHER_NAMES.iter().find(|(p, _)| *p == port).map(|(_, name)| *name))
         .unwrap_or_default()
@@ -186,7 +209,26 @@ pub const SOFTWARE: &[(&str, &str, bool)] = &[
     ("litellm", "LiteLLM", true),
     ("llama.cpp", "llama.cpp", true),
     ("openclaw", "OpenClaw", true),
+    ("paperclip", "Paperclip", true),
     ("opencode", "OpenCode", true),
+    ("hermes agent", "Hermes Agent", true),
+    ("dsh local build", "DeepSeek Harness", true),
+    ("openhands", "OpenHands", true),
+    ("deerflow", "DeerFlow", true),
+    ("autogpt", "AutoGPT", true),
+    ("agent zero", "Agent Zero", true),
+    ("astrbot", "AstrBot", true),
+    ("nanobot", "nanobot", true),
+    ("ragflow", "RAGFlow", true),
+    ("crawl4ai", "Crawl4AI", true),
+    ("firecrawl", "Firecrawl", true),
+    ("khoj", "Khoj", true),
+    ("lobehub", "LobeHub", true),
+    ("lobechat", "LobeHub", true),
+    ("localai", "LocalAI", true),
+    ("invoke workbench", "InvokeAI", true),
+    ("koboldcpp", "KoboldCpp", true),
+    ("xinference", "Xinference", true),
     ("letta", "Letta", true),
     ("qdrant", "Qdrant", true),
     ("tensorboard", "TensorBoard", true),
@@ -266,7 +308,7 @@ mod tests {
         assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), ports.len());
         assert_eq!(name(11434), "Ollama");
         assert_eq!(name(25), "SMTP");
-        assert_eq!(name(12345), "");
+        assert_eq!(name(54321), "");
         // Une requête HTTP sur ce port ferait imprimer une page.
         assert!(SERVICES.iter().any(|s| s.port == 9100 && s.web == No));
     }
@@ -285,5 +327,26 @@ mod tests {
         assert!(contains_word("dify - login", "dify"));
         assert!(!contains_word("modify settings", "dify"));
         assert!(!contains_word("complex", "plex"));
+    }
+
+    #[test]
+    fn catalog_is_consistent() {
+        let ports = default_ports();
+        assert_eq!(
+            ports.iter().collect::<BTreeSet<_>>().len(),
+            ports.len(),
+            "port en double"
+        );
+        for port in [3100, 9119, 8000, 11434, 18789] {
+            assert!(ports.contains(&port), "{port}");
+        }
+    }
+
+    #[test]
+    fn finds_apps_in_titles() {
+        assert_eq!(app_in_title("Homebox | Accueil"), Some("HomeBox"));
+        // Un mot courant dans une phrase ne suffit pas.
+        assert_eq!(app_in_title("Are you sure to trip"), None);
+        assert_eq!(app_in_title(""), None);
     }
 }

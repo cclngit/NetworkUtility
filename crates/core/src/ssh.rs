@@ -197,6 +197,40 @@ pub const BACKUP_COMMANDS: &[(&str, &str)] = &[
     ("openwrt", "uci export"),
 ];
 
+/// Lit le matériel d'une machine Linux ou macOS, sans rien modifier.
+pub const HARDWARE_COMMAND: &str = "\
+printf 'model='; (tr -d '\\0' </proc/device-tree/model || cat /sys/class/dmi/id/product_name || sysctl -n hw.model) 2>/dev/null; \
+printf '\\nvirt='; systemd-detect-virt 2>/dev/null; \
+printf '\\nhost='; uname -n";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hardware {
+    pub model: String,
+    pub hostname: Option<String>,
+}
+
+/// Interprète la sortie de [`HARDWARE_COMMAND`].
+pub fn parse_hardware(output: &str) -> Option<Hardware> {
+    let value = |key: &str| {
+        let line = output.lines().find_map(|l| l.strip_prefix(key))?;
+        Some(crate::identify::clean(line)).filter(|v| !v.is_empty())
+    };
+    let model = value("model=");
+    let model = match value("virt=").as_deref() {
+        None | Some("none") => model?,
+        // Un conteneur partage le noyau de son hôte : le modèle lu est celui de l'hôte.
+        Some(kind @ ("lxc" | "lxc-libvirt" | "docker" | "podman" | "systemd-nspawn")) => match model {
+            Some(model) => format!("Conteneur {kind} sur {model}"),
+            None => format!("Conteneur {kind}"),
+        },
+        Some(kind) => format!("Machine virtuelle {kind}"),
+    };
+    Some(Hardware {
+        model,
+        hostname: value("host="),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +252,26 @@ mod tests {
             "netutil-unknown-host SHA256:abc"
         );
         assert_eq!(answer(host, pass(), Some("SHA256:abc".into())).unwrap(), "SHA256:abc");
+    }
+
+    #[test]
+    fn reads_hardware() {
+        let read = |text: &str| parse_hardware(text).map(|h| h.model);
+        let radxa = parse_hardware("model=Radxa ROCK 5B\nvirt=none\n\nhost=labo\n").unwrap();
+        assert_eq!(
+            (radxa.model.as_str(), radxa.hostname.as_deref()),
+            ("Radxa ROCK 5B", Some("labo"))
+        );
+        assert_eq!(
+            read("model=Radxa ROCK 5B\nvirt=lxc\nhost=a").unwrap(),
+            "Conteneur lxc sur Radxa ROCK 5B"
+        );
+        assert_eq!(
+            read("model=Standard PC\n\nvirt=kvm\n\nhost=a").unwrap(),
+            "Machine virtuelle kvm"
+        );
+        assert_eq!(read("model=\nvirt=\nhost=a"), None);
+        assert_eq!(read("% Invalid input"), None);
     }
 
     #[test]

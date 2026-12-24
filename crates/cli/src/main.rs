@@ -14,7 +14,6 @@ use netutil_core::{
     http::{self, HttpRequest},
     net,
     scan::{self, ScanOptions},
-    services,
     snmp::{self, Row, SetValue, SnmpTarget},
     ssh::{self, SshTarget},
     update::{self, Update},
@@ -77,6 +76,11 @@ enum Cmd {
         /// Commande à exécuter, après « -- »
         #[arg(last = true)]
         commande: Vec<String>,
+    },
+    /// Lire par SSH le matériel exact d'une machine (Radxa, Raspberry Pi, PC…)
+    Identify {
+        #[command(flatten)]
+        ssh: SshArgs,
     },
     /// Sauvegarder par SSH la configuration d'un équipement
     Backup {
@@ -247,15 +251,16 @@ async fn run(command: Cmd) -> Result<ExitCode> {
             let (tx, printer) = progress_line();
             let result = scan::scan_ports(ip, allow_public, Some(tx)).await;
             printer.await.ok();
-            let ports = result?;
-            for port in &ports {
-                println!("{port:<6} {}", services::name(*port));
+            let found = result?;
+            for e in &found {
+                println!("{:<6} {}", e.port, e.name);
             }
-            eprintln!("{} port(s) ouvert(s)", ports.len());
+            eprintln!("{} port(s) ouvert(s)", found.len());
             if inventory.find(&cible)?.is_some() {
                 Inventory::edit(|inv| {
                     let i = known(inv, &cible)?;
-                    inv.devices[i].ports = ports;
+                    inv.devices[i].ports = found.iter().map(|e| e.port).collect();
+                    inv.devices[i].endpoints = found;
                     Ok(())
                 })?;
             }
@@ -292,6 +297,18 @@ async fn run(command: Cmd) -> Result<ExitCode> {
             let command = (!commande.is_empty()).then(|| commande.join(" "));
             let code = ssh::interactive(&args.target()?, command.as_deref()).await?;
             return Ok(ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1)));
+        }
+        Cmd::Identify { ssh: args } => {
+            known(&Inventory::load()?, &args.cible)?;
+            let limit = Duration::from_secs(60);
+            let out = ssh::run(&args.target()?, ssh::HARDWARE_COMMAND, &ssh::Auth::Terminal, limit).await?;
+            let hardware = ssh::parse_hardware(&out.stdout).context("cette machine n'indique pas son matériel")?;
+            println!("{}", hardware.model);
+            Inventory::edit(|inv| {
+                let i = known(inv, &args.cible)?;
+                inv.devices[i].set_hardware(hardware);
+                Ok(())
+            })?;
         }
         Cmd::Backup {
             ssh: args,
@@ -452,7 +469,7 @@ fn print_devices(inventory: &Inventory, json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<16} {:<18} {:<30} {:<24} {:<22} PORTS",
+        "{:<16} {:<18} {:<30} {:<24} {:<22} SERVICES ET PORTS",
         "IP", "MAC", "TYPE", "NOM", "FABRICANT"
     );
     for d in &inventory.devices {
@@ -461,10 +478,13 @@ fn print_devices(inventory: &Inventory, json: bool) -> Result<()> {
             "{:<16} {:<18} {:<30} {:<24} {:<22} {}",
             d.ip.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
             d.mac.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-            cut(d.type_label().to_owned(), 30),
+            cut(d.type_label(), 30),
             cut(d.name.clone().or(d.hostname.clone()).unwrap_or_else(|| "-".into()), 24),
             cut(d.vendor.clone().unwrap_or_else(|| "-".into()), 22),
-            d.ports_text(),
+            match d.services_text() {
+                text if text.is_empty() => d.ports_text(),
+                text => format!("{text} · {}", d.ports_text()),
+            },
         );
     }
     eprintln!("{} équipement(s)", inventory.devices.len());

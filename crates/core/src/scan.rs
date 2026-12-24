@@ -15,8 +15,9 @@ use futures::{StreamExt, stream};
 use tokio::{net::TcpStream, sync::mpsc::UnboundedSender, time::timeout};
 
 use crate::{
-    device::{Device, DeviceKind},
+    device::{Device, DeviceKind, Endpoint},
     identify::{self, Evidence},
+    mdns,
     net::{self, IpRange},
     services,
 };
@@ -131,9 +132,10 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     }
 
     let ips: Vec<_> = alive.keys().copied().collect();
-    let (probes, upnp) = tokio::join!(
+    let (probes, upnp, mdns) = tokio::join!(
         probe_all(pairs(&ips, &options.ports), options.timeout, "Ports", progress.as_ref()),
         identify::upnp_devices(&range),
+        mdns::lookup(&range, &ips),
     );
     for (ip, port, result) in probes {
         if result == Probe::Open {
@@ -148,11 +150,14 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     let mut devices = stream::iter(alive)
         .map(|(ip, mut ports)| {
             let (mac, upnp, web) = (arp.get(&ip).copied(), upnp.get(&ip).cloned(), &web);
+            let announce = mdns.get(&ip).cloned().unwrap_or_default();
             async move {
                 ports.sort_unstable();
                 ports.dedup();
                 let vendor = mac.and_then(|m| m.vendor()).map(str::to_owned);
-                let (hostname, (ssh_banner, pages)) = tokio::join!(reverse_dns(ip), identify::collect(ip, &ports, web));
+                let (hostname, (ssh_banner, pages)) =
+                    tokio::join!(reverse_dns(ip), identify::collect(ip, &ports, web, false));
+                let hostname = hostname.or(announce.hostname);
                 let evidence = Evidence {
                     gateway: gateway == Some(ip),
                     mac,
@@ -162,9 +167,10 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     ssh_banner,
                     pages,
                     upnp,
+                    mdns_model: announce.model,
                 };
-                let services = identify::software(&evidence);
                 let found = identify::identify(&evidence);
+                let endpoints = identify::endpoints(&ports, &evidence.pages);
                 Device {
                     ip: Some(ip),
                     mac,
@@ -176,7 +182,8 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     model: found.map(|f| f.model),
                     hostname,
                     vendor,
-                    services: services.iter().map(|(name, _)| (*name).to_owned()).collect(),
+                    endpoints,
+                    hardware: None,
                     ports,
                     last_seen: now,
                 }
@@ -201,12 +208,12 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
 }
 
 /// Teste les 65 535 ports TCP d'un équipement. Quelques secondes s'il refuse les connexions,
-/// environ quatre minutes s'il les ignore en silence.
+/// environ quatre minutes s'il les ignore en silence. Identifie ensuite ce qui répond.
 pub async fn scan_ports(
     ip: Ipv4Addr,
     allow_public: bool,
     progress: Option<UnboundedSender<Progress>>,
-) -> Result<Vec<u16>> {
+) -> Result<Vec<Endpoint>> {
     if !allow_public && !IpRange::from(ip).is_private() {
         bail!("{ip} n'est pas une adresse privée ; scan refusé sans autorisation explicite");
     }
@@ -214,7 +221,9 @@ pub async fn scan_ports(
     let common = services::default_ports();
     let rest = (1..=u16::MAX).filter(|port| !common.contains(port));
     let ports = common.iter().copied().chain(rest);
-    Ok(open_ports(ip, ports, progress.as_ref()).await)
+    let open = open_ports(ip, ports, progress.as_ref()).await;
+    let (_, pages) = identify::collect(ip, &open, &identify::web_client()?, true).await;
+    Ok(identify::endpoints(&open, &pages))
 }
 
 async fn open_ports(
@@ -262,7 +271,8 @@ mod tests {
             scan_ports(Ipv4Addr::LOCALHOST, false, None)
                 .await
                 .unwrap()
-                .contains(&port)
+                .iter()
+                .any(|e| e.port == port)
         );
         assert!(scan_ports(Ipv4Addr::new(8, 8, 8, 8), false, None).await.is_err());
     }

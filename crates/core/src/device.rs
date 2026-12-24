@@ -3,6 +3,8 @@ use std::{fmt, net::Ipv4Addr, str::FromStr};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::ssh::Hardware;
+
 /// Adresse MAC. Accepte `aa:bb:…`, `aa-bb-…` et les octets à un chiffre de macOS (`0:1b:…`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -145,6 +147,16 @@ impl DeviceKind {
     }
 }
 
+/// Service qui répond sur un port. Un équipement peut en héberger plusieurs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub port: u16,
+    /// Logiciel reconnu, sinon titre de la page, sinon usage habituel du port.
+    pub name: String,
+    /// Vrai si l'équipement s'est identifié ; faux si le nom n'est qu'un usage habituel.
+    pub recognized: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     /// `None` quand l'adresse connue a depuis été reprise par un autre équipement.
@@ -162,9 +174,12 @@ pub struct Device {
     #[serde(default)]
     pub clue: Option<String>,
     pub ports: Vec<u16>,
-    /// Logiciels reconnus (« Ollama », « Jellyfin »…).
+    /// Ce qui répond sur chaque port ouvert.
     #[serde(default)]
-    pub services: Vec<String>,
+    pub endpoints: Vec<Endpoint>,
+    /// Matériel saisi par l'utilisateur ou lu par SSH ; un scan ne le modifie jamais.
+    #[serde(default)]
+    pub hardware: Option<String>,
     /// Secondes Unix.
     pub last_seen: u64,
 }
@@ -179,9 +194,34 @@ impl Device {
             .unwrap_or_else(|| "?".into())
     }
 
-    /// Modèle reconnu, sinon grande catégorie.
-    pub fn type_label(&self) -> &str {
-        self.model.as_deref().unwrap_or(self.kind.label())
+    /// Matériel confirmé, puis rôle reconnu, sinon grande catégorie.
+    pub fn type_label(&self) -> String {
+        let model = self.model.as_deref();
+        match &self.hardware {
+            // « Linux » ou « machine virtuelle » n'ajoute rien à un matériel connu.
+            Some(hardware) => match model.filter(|m| !m.starts_with("Linux") && !m.starts_with("Machine virtuelle")) {
+                Some(model) => format!("{hardware} · {model}"),
+                None => hardware.clone(),
+            },
+            None => model.unwrap_or(self.kind.label()).to_owned(),
+        }
+    }
+
+    /// Enregistre le matériel lu sur la machine elle-même.
+    pub fn set_hardware(&mut self, read: Hardware) {
+        self.hardware = Some(read.model);
+        self.hostname = read.hostname.or(self.hostname.take());
+    }
+
+    /// Logiciels reconnus, sans doublon.
+    pub fn services_text(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for e in self.endpoints.iter().filter(|e| e.recognized) {
+            if !names.contains(&e.name.as_str()) {
+                names.push(&e.name);
+            }
+        }
+        names.join(", ")
     }
 
     pub fn ports_text(&self) -> String {

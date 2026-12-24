@@ -5,7 +5,10 @@ de commande, en Rust, pour macOS, Linux et Windows.
 
 - **Scan** sans droits administrateur : connexions TCP, table ARP, DNS inverse, UPnP.
 - **Identification** : box internet, Proxmox, Raspberry Pi, NAS, pare-feu, objets connectés, et
-  services homelab ou IA (Jellyfin, Portainer, Home Assistant, Ollama, Open WebUI, ComfyUI…).
+  applications homelab ou agents IA (Jellyfin, Home Assistant, Ollama, Paperclip, OpenClaw…). Tous
+  les services d'une même machine sont listés, port par port.
+- **Matériel exact par SSH** : une carte Radxa, Orange Pi ou autre n'annonce souvent rien sur le
+  réseau. « Identifier le matériel » lit son modèle sur la machine, sans rien modifier.
 - **Inventaire** persistant, qui suit un équipement par son adresse MAC quand son IP change.
 - **Scan des ports** d'un équipement (65 535 ports TCP), par un bouton ou une commande.
 - **Actions** : SSH, SNMP v2c, Wake-on-LAN, API HTTP.
@@ -49,6 +52,7 @@ netutil list
 netutil rename 192.168.1.20 nas
 netutil wake nas
 netutil ssh nas -u admin -- uptime
+netutil identify 192.168.1.11 -u radxa         # modèle exact de la carte
 netutil backup routeur -u admin --profil mikrotik -o routeur.rsc
 netutil snmp info switch                      # communauté : -c ou NETUTIL_COMMUNITY
 netutil snmp set switch 1.3.6.1.2.1.1.6.0 "s:Baie 2"

@@ -72,11 +72,13 @@ fn text(device: &Device, col: usize) -> String {
     match col {
         0 => device.label(),
         1 => device.ip.map(|ip| ip.to_string()).unwrap_or_else(|| "—".into()),
-        2 => device.type_label().into(),
+        2 => device.type_label(),
         3 => device.vendor.clone().unwrap_or_else(|| "—".into()),
         4 => device.mac.map(|mac| mac.to_string()).unwrap_or_else(|| "—".into()),
-        5 if device.services.is_empty() => device.ports_text(),
-        _ => format!("{} · {}", device.services.join(", "), device.ports_text()),
+        _ => match device.services_text() {
+            services if services.is_empty() => device.ports_text(),
+            services => format!("{services} · {}", device.ports_text()),
+        },
     }
 }
 
@@ -148,7 +150,8 @@ mod tests {
             model: None,
             clue: None,
             ports: vec![],
-            services: vec![],
+            endpoints: vec![],
+            hardware: None,
             last_seen: 0,
         };
         let mut table = DeviceTable {

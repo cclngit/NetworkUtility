@@ -11,12 +11,13 @@ use gpui_kit::component::{
     select::{Select, SelectState},
     tab::{Tab, TabBar},
     table::{DataTable, TableEvent, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use netutil_core::{
-    Device, Inventory, IpRange, Settings,
+    Device, Endpoint, Inventory, IpRange, Settings,
     http::{self, HttpRequest},
     identify, net,
     scan::{self, Progress, ScanOptions},
@@ -56,6 +57,9 @@ struct SshJob {
     target: SshTarget,
     command: String,
     password: Option<String>,
+    /// Lecture du matériel : la sortie complète la fiche de l'équipement `device`.
+    identify: bool,
+    device: String,
 }
 
 pub struct NetApp {
@@ -66,6 +70,7 @@ pub struct NetApp {
     network: Entity<InputState>,
     filter: Entity<InputState>,
     name: Entity<InputState>,
+    hardware: Entity<InputState>,
     ssh_user: Entity<InputState>,
     ssh_password: Entity<InputState>,
     ssh_command: Entity<InputState>,
@@ -113,6 +118,7 @@ impl NetApp {
         );
         let filter = input("Filtrer…", String::new());
         let name = input("Nom de l'équipement", String::new());
+        let hardware = input("Matériel (ex. Radxa ROCK 5B)", String::new());
         let ssh_user = input("Utilisateur", settings.ssh_user.clone());
         let ssh_password = input("Mot de passe (facultatif)", String::new());
         let ssh_command = input("Commande", String::new());
@@ -188,6 +194,7 @@ impl NetApp {
             network,
             filter,
             name,
+            hardware,
             ssh_user,
             ssh_password,
             ssh_command,
@@ -269,7 +276,9 @@ impl NetApp {
         }
         let name = device.as_ref().and_then(|d| d.name.clone()).unwrap_or_default();
         let url = device.as_ref().and_then(|d| Some(identify::web_url(d.ip?, &d.ports)));
+        let hardware = device.as_ref().and_then(|d| d.hardware.clone()).unwrap_or_default();
         self.name.update(cx, |s, cx| s.set_value(name, window, cx));
+        self.hardware.update(cx, |s, cx| s.set_value(hardware, window, cx));
         self.url
             .update(cx, |s, cx| s.set_value(url.unwrap_or_default(), window, cx));
         // Un secret saisi pour un équipement ne doit pas partir vers le suivant.
@@ -300,8 +309,10 @@ impl NetApp {
 
     fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_owned();
+        let hardware = self.hardware.read(cx).value().trim().to_owned();
         self.edit_selected(window, cx, |inventory, i| {
             inventory.devices[i].name = (!name.is_empty()).then_some(name);
+            inventory.devices[i].hardware = (!hardware.is_empty()).then_some(hardware);
         });
     }
 
@@ -397,7 +408,8 @@ impl NetApp {
                 let saved = ports.and_then(|ports| {
                     Inventory::edit(|inventory| {
                         if let Some(i) = inventory.find(&id)? {
-                            inventory.devices[i].ports = ports.clone();
+                            inventory.devices[i].ports = ports.iter().map(|e| e.port).collect();
+                            inventory.devices[i].endpoints = ports.clone();
                         }
                         Ok(ports)
                     })
@@ -430,14 +442,14 @@ impl NetApp {
         self.run_action_or(title, window, cx, action, |_, _, _, _| {});
     }
 
-    /// Comme [`Self::run_action`], avec un traitement propre en cas d'erreur.
+    /// Comme [`Self::run_action`], suivi d'un traitement propre au résultat.
     fn run_action_or(
         &mut self,
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
         action: impl Future<Output = Result<String>> + Send + 'static,
-        on_error: impl FnOnce(&mut Self, &anyhow::Error, &mut Window, &mut Context<Self>) + 'static,
+        done: impl FnOnce(&mut Self, &Result<String>, &mut Window, &mut Context<Self>) + 'static,
     ) {
         if self.busy {
             return;
@@ -449,13 +461,12 @@ impl NetApp {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                match result {
-                    Ok(text) => this.show_output(title, text, window, cx),
-                    Err(e) => {
-                        this.show_output(title, format!("Erreur : {e:#}"), window, cx);
-                        on_error(this, &e, window, cx);
-                    }
-                }
+                let text = match &result {
+                    Ok(text) => text.clone(),
+                    Err(e) => format!("Erreur : {e:#}"),
+                };
+                this.show_output(title, text, window, cx);
+                done(this, &result, window, cx);
             })
         })
         .detach_and_log_err(cx);
@@ -511,6 +522,10 @@ impl NetApp {
 
     fn run_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let command = self.ssh_command.read(cx).value().trim().to_owned();
+        self.prepare_ssh(command, false, window, cx);
+    }
+
+    fn prepare_ssh(&mut self, command: String, identify: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((label, host)) = self.selected_host() else {
             return;
         };
@@ -528,6 +543,8 @@ impl NetApp {
             },
             command,
             password: (!password.is_empty()).then_some(password),
+            identify,
+            device: self.selected.as_ref().map(key).unwrap_or_default(),
         };
         let risky = ["reboot", "reload", "shutdown", "poweroff", "halt", "reset", "erase"];
         let lower = job.command.to_lowercase();
@@ -542,7 +559,8 @@ impl NetApp {
     }
 
     fn start_ssh(&mut self, job: SshJob, fingerprint: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let title = format!("{} · {}", job.label, job.command);
+        let what = if job.identify { "matériel" } else { &job.command };
+        let title = format!("{} · {what}", job.label);
         let auth = Auth::Askpass {
             password: job.password.clone(),
             fingerprint,
@@ -564,7 +582,16 @@ impl NetApp {
                 text
             })
         };
-        self.run_action_or(title, window, cx, action, move |this, error, window, cx| {
+        self.run_action_or(title, window, cx, action, move |this, result, window, cx| {
+            let error = match result {
+                Err(error) => error,
+                Ok(output) => {
+                    if job.identify {
+                        this.save_hardware(&job, output, window, cx);
+                    }
+                    return;
+                }
+            };
             // Première connexion : l'utilisateur compare l'empreinte, puis la commande repart.
             if let Some(UnknownHost { fingerprint }) = error.downcast_ref() {
                 let fingerprint = fingerprint.clone();
@@ -583,6 +610,31 @@ impl NetApp {
                 );
             }
         });
+    }
+
+    fn save_hardware(&mut self, job: &SshJob, output: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hardware) = ssh::parse_hardware(output) else {
+            let text = "Cette machine n'indique pas son matériel ; vous pouvez le saisir dans la fiche.";
+            return window.push_notification(Notification::warning(text), cx);
+        };
+        let model = hardware.model.clone();
+        let saved = Inventory::edit(|inventory| {
+            let i = inventory
+                .find(&job.device)?
+                .context("équipement absent de l'inventaire")?;
+            inventory.devices[i].set_hardware(hardware);
+            Ok(())
+        });
+        match saved {
+            Ok((inventory, ())) => {
+                self.show_inventory(inventory, cx);
+                if self.selected.as_ref().map(key).as_ref() == Some(&job.device) {
+                    self.hardware.update(cx, |s, cx| s.set_value(model.clone(), window, cx));
+                }
+                window.push_notification(Notification::success(format!("{} : {model}", job.label)), cx);
+            }
+            Err(e) => window.push_notification(Notification::error(format!("{e:#}")), cx),
+        }
     }
 
     fn snmp_target(&self, cx: &App) -> Option<(String, SnmpTarget)> {
@@ -877,13 +929,61 @@ impl NetApp {
 
     fn render_details(&self, device: &Device, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let line = |label: &'static str, value: String| {
+        let hover = cx.theme().muted;
+        // Un clic copie la valeur entière, même tronquée à l'affichage.
+        let line = |label: &'static str, value: Option<String>| {
+            let copied = value.clone().filter(|v| !v.is_empty());
             h_flex()
+                .id(label)
                 .gap_2()
                 .text_sm()
+                .rounded_sm()
                 .child(div().w(px(90.)).flex_shrink_0().text_color(muted).child(label))
-                .child(div().flex_1().min_w_0().truncate().child(value))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(copied.clone().unwrap_or_else(|| "—".into())),
+                )
+                .when_some(copied, |this, text| copyable(this, text, hover))
         };
+        let services = device.endpoints.iter().map(|e| {
+            let text = if e.name.is_empty() {
+                e.port.to_string()
+            } else {
+                format!("{} {}", e.port, e.name)
+            };
+            let row = h_flex()
+                .id(("service", usize::from(e.port)))
+                .gap_2()
+                .text_sm()
+                .rounded_sm()
+                .child(
+                    div()
+                        .w(px(50.))
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .child(e.port.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(!e.recognized, |this| this.text_color(muted))
+                        .child(if e.name.is_empty() { "?".into() } else { e.name.clone() }),
+                );
+            copyable(row, text, hover)
+        });
+        let title = div()
+            .id("title")
+            .text_lg()
+            .font_semibold()
+            .truncate()
+            .rounded_sm()
+            .child(device.label());
+        let everything = summary(device);
         // Un scan peut viser un autre équipement que celui affiché : le bouton est alors inactif.
         let port_button = Button::new("ports").small();
         let port_button = match &self.port_scan {
@@ -892,36 +992,61 @@ impl NetApp {
                 .label("Scanner les ports")
                 .disabled(other.is_some() || device.ip.is_none()),
         };
-        let or_dash = |value: Option<String>| value.unwrap_or_else(|| "—".into());
         let tabs = ["SSH", "SNMP", "HTTP"];
         v_flex()
             .size_full()
             .p_4()
             .gap_3()
-            .child(div().text_lg().font_semibold().truncate().child(device.label()))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(copyable(title, device.label(), hover)))
+                    .child(
+                        Button::new("copy-all")
+                            .xsmall()
+                            .ghost()
+                            .label("Tout copier")
+                            .on_click(move |_, window, cx| copy(everything.clone(), window, cx)),
+                    ),
+            )
             .child(
                 v_flex()
                     .gap_1()
-                    .child(line("Type", device.type_label().to_owned()))
-                    .child(line("Indice", or_dash(device.clue.clone())))
-                    .child(line("IP", or_dash(device.ip.map(|ip| ip.to_string()))))
-                    .child(line("MAC", or_dash(device.mac.map(|mac| mac.to_string()))))
-                    .child(line(
-                        "Services",
-                        or_dash((!device.services.is_empty()).then(|| device.services.join(", "))),
-                    ))
-                    .child(line("Hôte", or_dash(device.hostname.clone())))
-                    .child(line("Fabricant", or_dash(device.vendor.clone())))
-                    .child(line("Ports", device.ports_text())),
+                    .child(line("Type", Some(device.type_label())))
+                    .child(line("Indice", device.clue.clone()))
+                    .child(line("IP", device.ip.map(|ip| ip.to_string())))
+                    .child(line("MAC", device.mac.map(|mac| mac.to_string())))
+                    .child(line("Hôte", device.hostname.clone()))
+                    .child(line("Fabricant", device.vendor.clone()))
+                    // La liste des services, en dessous, donne déjà les ports.
+                    .when(device.endpoints.is_empty(), |this| {
+                        this.child(line("Ports", Some(device.ports_text())))
+                    }),
             )
+            .when(!device.endpoints.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .id("services")
+                        .max_h(px(130.))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(services),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.name).small().aria_label("Nom")))
                     .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.hardware).small().aria_label("Matériel")),
+                    )
+                    .child(
                         Button::new("rename")
                             .small()
-                            .label("Renommer")
+                            .label("Enregistrer")
                             .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))),
                     ),
             )
@@ -964,11 +1089,27 @@ impl NetApp {
                 _ => self.render_http(cx).into_any_element(),
             })
             .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .truncate()
-                    .child(self.output_title.clone()),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(muted)
+                            .truncate()
+                            .child(self.output_title.clone()),
+                    )
+                    .child(
+                        Button::new("copy-output")
+                            .xsmall()
+                            .ghost()
+                            .label("Copier le résultat")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let text = this.output.read(cx).value().to_string();
+                                copy(text, window, cx);
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -1019,6 +1160,16 @@ impl NetApp {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
+                    .child(
+                        Button::new("identify")
+                            .xsmall()
+                            .label("Identifier le matériel")
+                            .tooltip("Lit le modèle exact par SSH, sans rien modifier")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prepare_ssh(ssh::HARDWARE_COMMAND.into(), true, window, cx)
+                            })),
+                    )
                     .children(SSH_PRESETS.map(|(label, command)| {
                         // Remplit seulement le champ : l'utilisateur relit avant d'exécuter.
                         Button::new(label).xsmall().outline().label(label).on_click(cx.listener(
@@ -1163,11 +1314,50 @@ fn apply_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
     }
 }
 
-fn ports_text(ports: &[u16]) -> String {
+fn copy(text: String, window: &mut Window, cx: &mut App) {
+    if text.is_empty() {
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    window.push_notification(Notification::success("Copié"), cx);
+}
+
+/// Rend un élément cliquable pour copier `text`.
+fn copyable(element: Stateful<Div>, text: String, hover: Hsla) -> Stateful<Div> {
+    element
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .tooltip(|window, cx| Tooltip::new("Cliquer pour copier").build(window, cx))
+        .on_click(move |_, window, cx| copy(text.clone(), window, cx))
+}
+
+/// Fiche complète en texte, pour « Tout copier ».
+fn summary(device: &Device) -> String {
+    let mut lines = vec![
+        format!("Nom : {}", device.label()),
+        format!("Type : {}", device.type_label()),
+    ];
+    let mut add = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            lines.push(format!("{label} : {value}"));
+        }
+    };
+    add("Indice", device.clue.clone());
+    add("IP", device.ip.map(|ip| ip.to_string()));
+    add("MAC", device.mac.map(|mac| mac.to_string()));
+    add("Hôte", device.hostname.clone());
+    add("Fabricant", device.vendor.clone());
+    add("Ports", Some(device.ports_text()).filter(|p| !p.is_empty()));
+    let services = device.endpoints.iter().filter(|e| !e.name.is_empty());
+    lines.extend(services.map(|e| format!("  {} {}", e.port, e.name)));
+    lines.join("\n")
+}
+
+fn ports_text(ports: &[Endpoint]) -> String {
     if ports.is_empty() {
         return "Aucun port TCP ouvert.".into();
     }
-    let lines: Vec<_> = ports.iter().map(|p| format!("{p:<6} {}", services::name(*p))).collect();
+    let lines: Vec<_> = ports.iter().map(|e| format!("{:<6} {}", e.port, e.name)).collect();
     lines.join("\n")
 }
 

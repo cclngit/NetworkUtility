@@ -97,7 +97,10 @@ impl Inventory {
                     old.ports.extend(new.ports);
                     old.ports.sort_unstable();
                     old.ports.dedup();
-                    old.services = new.services;
+                    old.endpoints.retain(|e| !tested.contains(&e.port));
+                    old.endpoints.extend(new.endpoints);
+                    old.endpoints.sort_by_key(|e| e.port);
+                    old.endpoints.dedup_by_key(|e| e.port);
                     old.last_seen = new.last_seen;
                 }
                 None => self.devices.push(new),
@@ -153,7 +156,8 @@ mod tests {
             model: None,
             clue: None,
             ports: vec![],
-            services: vec![],
+            endpoints: vec![],
+            hardware: None,
             last_seen: 1,
         }
     }

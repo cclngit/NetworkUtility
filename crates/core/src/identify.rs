@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    device::{DeviceKind, Mac},
+    device::{DeviceKind, Endpoint, Mac},
     net::{self, IpRange},
     services::{self, SERVICES, SOFTWARE, Web},
 };
@@ -48,6 +48,7 @@ fn page_url(ip: Ipv4Addr, port: u16, web: Web) -> String {
 
 #[derive(Clone, Debug, Default)]
 pub struct Page {
+    pub port: u16,
     pub title: String,
     pub server: String,
     /// Domaine annoncé par l'authentification HTTP ; contient souvent le modèle.
@@ -77,6 +78,8 @@ pub struct Evidence<'a> {
     pub ssh_banner: Option<String>,
     pub pages: Vec<Page>,
     pub upnp: Option<Upnp>,
+    /// Modèle annoncé par mDNS.
+    pub mdns_model: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,28 +161,99 @@ const VENDORS: &[(&str, &str, DeviceKind)] = &[
     ("sony interactive", "PlayStation", Iot),
 ];
 
+/// Logiciel reconnu sur une page, et s'il s'agit d'un outil IA.
+fn page_software(page: &Page) -> Option<(&'static str, bool)> {
+    let text = format!("{} | {} | {} | {}", page.title, page.server, page.realm, page.text).to_lowercase();
+    let named = SOFTWARE.iter().find(|(word, ..)| services::contains_word(&text, word));
+    named
+        .map(|(_, name, ai)| (*name, *ai))
+        .or(page.model_api.map(|name| (name, true)))
+        .or_else(|| services::app_in_title(&page.title).map(|name| (name, false)))
+}
+
 /// Logiciels reconnus sur les pages web, avec leur appartenance aux outils IA.
-pub fn software(e: &Evidence<'_>) -> Vec<(&'static str, bool)> {
+fn software(pages: &[Page]) -> Vec<(&'static str, bool)> {
     let mut found = Vec::new();
-    for page in &e.pages {
-        let text = format!("{} | {} | {} | {}", page.title, page.server, page.realm, page.text).to_lowercase();
-        let named = SOFTWARE.iter().find(|(word, ..)| services::contains_word(&text, word));
-        let hit = named
-            .map(|(_, name, ai)| (*name, *ai))
-            .or(page.model_api.map(|name| (name, true)));
-        if let Some(hit) = hit
-            && !found.contains(&hit)
-        {
+    for hit in pages.iter().filter_map(page_software) {
+        if !found.contains(&hit) {
             found.push(hit);
         }
     }
     found
 }
 
+/// Nomme ce qui répond sur chaque port ouvert.
+pub fn endpoints(ports: &[u16], pages: &[Page]) -> Vec<Endpoint> {
+    let name = |port: u16| {
+        let page = pages.iter().find(|p| p.port == port)?;
+        let product = || {
+            let text = format!("{} | {} | {}", page.title, page.server, page.realm).to_lowercase();
+            PRODUCTS
+                .iter()
+                .find(|(p, ..)| text.contains(p))
+                .map(|(_, name, _)| *name)
+        };
+        if let Some(known) = page_software(page).map(|(name, _)| name).or_else(product) {
+            return Some((known.to_owned(), true));
+        }
+        (!page.title.is_empty()).then(|| (format!("« {} »", page.title), false))
+    };
+    let endpoint = |&port: &u16| {
+        let (name, recognized) = name(port).unwrap_or_else(|| (services::name(port).to_owned(), false));
+        Endpoint { port, name, recognized }
+    };
+    ports.iter().map(endpoint).collect()
+}
+
+/// Cartes reconnues au début de leur nom d'hôte ; Radxa OS et les autres images d'usine donnent
+/// le nom du produit (`rock-5b`, `radxa-zero3`…).
+const BOARDS: &[(&str, &str)] = &[
+    ("raspberrypi", "Raspberry Pi"),
+    ("rockpro64", "PINE64"),
+    ("pine64", "PINE64"),
+    ("radxa", "Radxa"),
+    ("rock-pi", "Radxa"),
+    ("rockpi", "Radxa"),
+    ("rock-3", "Radxa"),
+    ("rock-4", "Radxa"),
+    ("rock-5", "Radxa"),
+    ("rock-s0", "Radxa"),
+    ("rock3", "Radxa"),
+    ("rock4", "Radxa"),
+    ("rock5", "Radxa"),
+    ("orangepi", "Orange Pi"),
+    ("orange-pi", "Orange Pi"),
+    ("bananapi", "Banana Pi"),
+    ("nanopi", "NanoPi"),
+    ("odroid", "ODROID"),
+    ("khadas", "Khadas"),
+    ("jetson", "NVIDIA Jetson"),
+    ("beaglebone", "BeagleBone"),
+];
+
+/// Carte (SBC) déduite du fabricant, du nom d'hôte ou du nom de nœud Proxmox.
+fn board(e: &Evidence<'_>) -> Option<(&'static str, String)> {
+    let vendor = e.vendor.unwrap_or_default().to_lowercase();
+    for (word, name) in [("raspberry pi", "Raspberry Pi"), ("xunlong", "Orange Pi")] {
+        if vendor.contains(word) {
+            return Some((name, "fabricant de la carte réseau".into()));
+        }
+    }
+    let node = e
+        .pages
+        .iter()
+        .find_map(|p| p.title.strip_suffix(" - Proxmox Virtual Environment"));
+    e.hostname.into_iter().chain(node).find_map(|host| {
+        let lower = host.to_lowercase();
+        let (_, name) = BOARDS.iter().find(|(prefix, _)| lower.starts_with(prefix))?;
+        Some((*name, format!("nom d'hôte : {host}")))
+    })
+}
+
 pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
     let mut found = role(e);
     // Des services reconnus décrivent mieux une machine que « Linux » ou « PC ».
-    let services = software(e);
+    let services = software(&e.pages);
     let generic = found
         .as_ref()
         .is_none_or(|f| f.model.starts_with("Linux") || f.model == "FreeBSD");
@@ -197,21 +271,17 @@ pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
         ));
     }
     // Le matériel complète le rôle : « Home Assistant · Raspberry Pi ».
-    let pi_clue = if e.vendor.is_some_and(|v| v.to_lowercase().contains("raspberry pi")) {
-        Some("fabricant de la carte réseau")
-    } else if e.hostname.is_some_and(|h| h.to_lowercase().starts_with("raspberrypi")) {
-        Some("nom d'hôte")
-    } else {
-        None
-    };
-    if let Some(clue) = pi_clue {
+    if let Some((board, clue)) = board(e) {
         match &mut found {
-            Some(f) if f.model.starts_with("Linux") || f.model.starts_with("Raspberry Pi") => {
-                f.model = "Raspberry Pi".into();
-                f.clue = clue.into();
+            Some(f) if f.model.starts_with("Linux") || f.model.starts_with(board) => {
+                f.model = board.into();
+                f.clue = clue;
             }
-            Some(f) => f.model += " · Raspberry Pi",
-            None => found = Some(identity("Raspberry Pi", Computer, clue)),
+            Some(f) => {
+                f.model = format!("{} · {board}", f.model);
+                f.clue = format!("{} ; {clue}", f.clue);
+            }
+            None => found = Some(identity(board, Computer, &clue)),
         }
     }
     if e.gateway {
@@ -284,6 +354,11 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
             });
         }
     }
+    if let Some(model) = &e.mdns_model {
+        let clue = format!("mDNS : « {model} »");
+        let known = search(PRODUCTS, model, &clue);
+        return known.or_else(|| Some(identity(model, DeviceKind::guess(e.ports, e.vendor), &clue)));
+    }
     let vendor = e.vendor.unwrap_or_default();
     if let Some(found) = search(VENDORS, vendor, &format!("fabricant : {vendor}")) {
         return Some(found);
@@ -323,7 +398,7 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
 }
 
 /// Texte venu du réseau : une ligne, sans caractère de contrôle, de longueur raisonnable.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = text
         .replace("&lt;", "<")
@@ -404,6 +479,7 @@ async fn fetch_page(client: &Client, url: String) -> Option<Page> {
     let title = tag(&body, "title");
     let text = if title.is_empty() { clean(&body) } else { String::new() };
     Some(Page {
+        port: 0,
         title,
         server,
         realm,
@@ -455,17 +531,40 @@ async fn ssh_banner(ip: Ipv4Addr) -> Option<String> {
 async fn read_service(client: &Client, ip: Ipv4Addr, port: u16, web: Web) -> Option<Page> {
     let url = page_url(ip, port, web);
     let mut page = fetch_page(client, url.clone()).await?;
+    page.port = port;
     if MODEL_API_PORTS.contains(&port) {
         page.model_api = model_api(client, &url, port).await;
     }
     Some(page)
 }
 
-/// Relève la bannière SSH et les pages d'accueil des ports ouverts.
-pub async fn collect(ip: Ipv4Addr, ports: &[u16], client: &Client) -> (Option<String>, Vec<Page>) {
-    let open = SERVICES.iter().filter(|s| s.web != Web::No && ports.contains(&s.port));
+/// Ports où une requête HTTP pourrait déclencher une impression.
+fn may_print(port: u16) -> bool {
+    port == 515 || (9100..=9109).contains(&port)
+}
+
+/// Relève la bannière SSH et les pages d'accueil des ports ouverts. `explore` interroge aussi en
+/// HTTP(S) les ports absents du catalogue, où se cachent les services déplacés.
+pub async fn collect(ip: Ipv4Addr, ports: &[u16], client: &Client, explore: bool) -> (Option<String>, Vec<Page>) {
+    let known = services::all()
+        .filter(|s| s.web != Web::No && ports.contains(&s.port))
+        .map(|s| (s.port, s.web, false));
+    let others = ports
+        .iter()
+        .filter(|port| explore && !may_print(**port) && services::name(**port).is_empty())
+        .take(48)
+        .map(|port| (*port, Web::Http, true));
     // Rassemblées d'avance : une itération paresseuse rendrait ce futur non `Send`.
-    let pages: Vec<_> = open.map(|s| read_service(client, ip, s.port, s.web)).collect();
+    let pages: Vec<_> = known
+        .chain(others)
+        .map(|(port, web, guess)| async move {
+            match read_service(client, ip, port, web).await {
+                Some(page) if !guess || !page.title.is_empty() || page_software(&page).is_some() => Some(page),
+                _ if guess => read_service(client, ip, port, Web::Https).await,
+                other => other,
+            }
+        })
+        .collect();
     let banner = async {
         if ports.contains(&22) {
             ssh_banner(ip).await
@@ -690,7 +789,7 @@ mod tests {
             pages,
             ..Default::default()
         };
-        assert_eq!(software(&e), [("Open WebUI", true), ("Ollama", true)]);
+        assert_eq!(software(&e.pages), [("Open WebUI", true), ("Ollama", true)]);
         let found = identify(&e).unwrap();
         assert_eq!((found.model.as_str(), found.kind), ("Serveur IA", Computer));
 
@@ -708,6 +807,66 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(identify(&nas).unwrap().model, "NAS Synology");
+    }
+
+    #[test]
+    fn recognises_boards_by_hostname() {
+        let banner = Some("SSH-2.0-OpenSSH_10.0p2 Debian-7".to_owned());
+        let radxa = Evidence {
+            hostname: Some("rock-5b"),
+            ssh_banner: banner,
+            ports: &[22],
+            ..Default::default()
+        };
+        assert_eq!(model(radxa).unwrap(), "Radxa");
+        let pages = page("radxa-zero3 - Proxmox Virtual Environment", "");
+        assert_eq!(
+            model(Evidence {
+                pages,
+                ..Default::default()
+            })
+            .unwrap(),
+            "Proxmox VE · Radxa"
+        );
+        assert_eq!(
+            identify(&Evidence {
+                hostname: Some("rocky"),
+                ..Default::default()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn lists_every_service_of_a_device() {
+        let on = |port: u16, title: &str| Page {
+            port,
+            title: title.into(),
+            ..Default::default()
+        };
+        let blocked = Page {
+            port: 3100,
+            text: "This hostname is not allowed for this Paperclip instance.".into(),
+            ..Default::default()
+        };
+        let pages = [on(80, "Mon site"), on(3000, "Grafana"), blocked];
+        let found = endpoints(&[22, 80, 3000, 3100, 54321], &pages);
+        let names: Vec<_> = found.iter().map(|e| (e.port, e.name.as_str(), e.recognized)).collect();
+        assert_eq!(
+            names,
+            [
+                (22, "SSH", false),
+                (80, "« Mon site »", false),
+                (3000, "Grafana", true),
+                (3100, "Paperclip", true),
+                (54321, "", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn never_sends_http_to_printers() {
+        assert!(may_print(9100) && may_print(515) && !may_print(3100));
     }
 
     #[test]
