@@ -16,6 +16,8 @@ manage the devices on your network.
 - **Device identification**: phones, tablets, Windows and Mac computers, TVs, internet routers,
   Proxmox, Raspberry Pi, NAS, firewalls, smart home devices and more, with the clue each result is
   based on.
+- **Real device names**: asks the DNS of the local router for the name each device gave it, even when
+  the computer uses another DNS server, and reads the exact model in it, such as "Google Pixel 9".
 - **Homelab and AI services**: checks more than 270 common ports and lists every service of a device,
   such as Jellyfin, Home Assistant, Ollama, Open WebUI, Paperclip, OpenClaw and Hermes Agent.
 - **Exact hardware over SSH**: reads the model of boards such as Radxa, Orange Pi or Raspberry Pi.

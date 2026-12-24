@@ -107,6 +107,28 @@ pub(crate) fn is_probable(model: &str) -> bool {
     model.ends_with(PROBABLE)
 }
 
+const ANDROID: &str = "Android (smartphone ou tablette)";
+/// Étiquettes sûres mais vagues : un nom d'appareil parlant les précise.
+const VAGUE: [&str; 6] = [
+    ANDROID,
+    "Smartphone Android",
+    "Tablette Android",
+    "Ordinateur (Quick Share)",
+    "iPhone ou iPad",
+    "Appareil Apple",
+];
+
+/// Précision d'une étiquette, de la supposition au modèle.
+pub(crate) fn precision(model: Option<&str>) -> u8 {
+    match model {
+        None => 0,
+        Some(m) if is_probable(m) => 1,
+        Some(ANDROID) => 2,
+        Some(m) if VAGUE.contains(&m) => 3,
+        Some(_) => 4,
+    }
+}
+
 /// Motifs cherchés (en minuscules) dans le titre, l'en-tête Server, le domaine et l'UPnP.
 /// L'ordre compte : le premier trouvé l'emporte.
 const PRODUCTS: &[(&str, &str, DeviceKind)] = &[
@@ -254,11 +276,11 @@ const BOARDS: &[(&str, &str)] = &[
 ];
 
 /// Carte (SBC) déduite du fabricant, du nom d'hôte ou du nom de nœud Proxmox.
-fn board(e: &Evidence<'_>) -> Option<(&'static str, String)> {
+fn board(e: &Evidence<'_>) -> Option<(String, String)> {
     let vendor = e.vendor.unwrap_or_default().to_lowercase();
     for (word, name) in [("raspberry pi", "Raspberry Pi"), ("xunlong", "Orange Pi")] {
         if vendor.contains(word) {
-            return Some((name, "fabricant de la carte réseau".into()));
+            return Some((name.into(), "fabricant de la carte réseau".into()));
         }
     }
     let node = e
@@ -268,8 +290,24 @@ fn board(e: &Evidence<'_>) -> Option<(&'static str, String)> {
     e.hostname.into_iter().chain(node).find_map(|host| {
         let lower = host.to_lowercase();
         let (_, name) = BOARDS.iter().find(|(prefix, _)| lower.starts_with(prefix))?;
-        Some((*name, format!("nom d'hôte : {host}")))
+        let name = rock_model(&lower).unwrap_or_else(|| (*name).to_owned());
+        Some((name, format!("nom d'hôte : {host}")))
     })
+}
+
+/// Modèle d'une carte ROCK : « rock-5c », ou « rock-5c1 » si les cartes sont numérotées.
+fn rock_model(host: &str) -> Option<String> {
+    let rest = host.strip_prefix("rock")?.trim_start_matches('-');
+    let (pi, rest) = match rest.strip_prefix("pi") {
+        Some(rest) => ("Pi ", rest.trim_start_matches('-')),
+        None => ("", rest),
+    };
+    let mut chars = rest.chars();
+    let number = chars.next().filter(char::is_ascii_digit)?;
+    let letter = chars.next().filter(char::is_ascii_lowercase)?;
+    // « rock-5-itx » ou « rock-5server » ne donnent pas de lettre de modèle.
+    let ends = chars.next().is_none_or(|c| !c.is_ascii_lowercase());
+    ends.then(|| format!("Radxa ROCK {pi}{number}{}", letter.to_ascii_uppercase()))
 }
 
 pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
@@ -295,15 +333,14 @@ pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
     // Le matériel complète le rôle : « Home Assistant · Raspberry Pi ».
     if let Some((board, clue)) = board(e) {
         match &mut found {
-            Some(f) if f.model.starts_with("Linux") || f.model.starts_with(board) || is_probable(&f.model) => {
-                f.model = board.into();
-                f.clue = clue;
+            Some(f) if f.model.starts_with("Linux") || f.model.starts_with(&board) || is_probable(&f.model) => {
+                *f = identity(&board, Computer, &clue);
             }
             Some(f) => {
                 f.model = format!("{} · {board}", f.model);
                 f.clue = format!("{} ; {clue}", f.clue);
             }
-            None => found = Some(identity(board, Computer, &clue)),
+            None => found = Some(identity(&board, Computer, &clue)),
         }
     }
     if e.gateway {
@@ -381,8 +418,15 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
     if let Some(model) = &e.media_model {
         return Some(identity(model, Media, "API publique de l'appareil"));
     }
+    let named = || {
+        names(e).find_map(|name| {
+            let (model, kind) = hints::from_name(name)?;
+            Some(identity(&model, kind, &format!("nom de l'appareil : {name}")))
+        })
+    };
     if let Some(found) = announced(&e.mdns) {
-        return Some(found);
+        let better = named().filter(|n| precision(Some(&n.model)) > precision(Some(&found.model)));
+        return Some(better.unwrap_or(found));
     }
     if let Some(u) = &e.upnp {
         let clue = format!("UPnP : « {} {} »", u.manufacturer, u.model);
@@ -409,10 +453,8 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
     if let Some(found) = windows_pc(e) {
         return Some(found);
     }
-    for name in names(e) {
-        if let Some((model, kind)) = hints::from_name(name) {
-            return Some(identity(model, kind, &format!("nom de l'appareil : {name}")));
-        }
+    if let Some(found) = named() {
+        return Some(found);
     }
     let vendor = e.vendor.unwrap_or_default();
     if let Some(found) = search(VENDORS, vendor, &format!("fabricant : {vendor}")) {
@@ -480,7 +522,7 @@ const ANNOUNCED: &[(&str, &str, DeviceKind)] = &[
     ("_octoprint._tcp", "OctoPrint (imprimante 3D)", Printer),
     ("_apple-mobdev2._tcp", "iPhone ou iPad", Mobile),
     ("_adb-tls-connect._tcp", "Android (débogage sans fil actif)", Mobile),
-    ("_nearbypresence._tcp", "Android (smartphone ou tablette)", Mobile),
+    ("_nearbypresence._tcp", ANDROID, Mobile),
     ("_dosvc._tcp", "PC Windows", Computer),
     ("_nvstream._tcp", "PC de jeu (NVIDIA GameStream)", Computer),
     ("_ipp._tcp", "Imprimante", Printer),
@@ -538,7 +580,7 @@ fn announced(announce: &Announce) -> Option<Identity> {
                 return Some(identity(format!("{maker} {model}").trim(), Media, &clue(s, &s.label)));
             }
             if let Some((name, kind)) = hints::from_name(&s.label) {
-                return Some(identity(name, kind, &clue(s, &s.label)));
+                return Some(identity(&name, kind, &clue(s, &s.label)));
             }
         }
     }
@@ -655,7 +697,15 @@ fn windows_pc(e: &Evidence<'_>) -> Option<Identity> {
     if let Some(n) = e.netbios.as_ref().filter(|_| !imitation) {
         return Some(identity("PC Windows", Computer, &format!("NetBIOS : {}", n.name)));
     }
-    let port = [5357, 7680, 135].into_iter().find(|p| e.ports.contains(p))?;
+    // Partage des mises à jour, propre à Windows. Son pare-feu bloque souvent le ping.
+    if e.ports.contains(&7680) && !imitation {
+        return Some(identity(
+            "PC Windows",
+            Computer,
+            "port 7680 : partage des mises à jour de Windows",
+        ));
+    }
+    let port = [5357, 135].into_iter().find(|p| e.ports.contains(p))?;
     is_windows_ttl(e.ttl).then(|| identity("PC Windows", Computer, &format!("port {port} et réponse au ping")))
 }
 
@@ -1131,6 +1181,14 @@ mod tests {
         };
         assert_eq!(model(named).unwrap(), "Android (smartphone ou tablette)");
 
+        // Le nom donné par la box précise l'annonce, sans jamais la rendre plus vague.
+        let quick = |host| Evidence {
+            hostname: Some(host),
+            ..announce("_fc9f5ed42c8a._tcp", "x", &["n=NAAAAAAAAAAAAAAAAAAAAAA"])
+        };
+        assert_eq!(model(quick("pixel-11-pro")).unwrap(), "Google Pixel 11 Pro");
+        assert_eq!(model(quick("android9")).unwrap(), "Tablette Android");
+
         let iphone = announce("_companion-link._tcp", "iPhone de Léa", &["rpMd=iPhone15,2"]);
         assert_eq!(model(iphone).unwrap(), "iPhone 14 Pro");
         let ipad = announce("_companion-link._tcp", "iPad du salon", &[]);
@@ -1141,6 +1199,16 @@ mod tests {
 
     #[test]
     fn recognises_windows_but_not_its_imitators() {
+        // Pare-feu de Windows : ping sans réponse, un seul port ouvert.
+        let firewalled = |ttl| Evidence {
+            vendor: Some("Intel Corporate"),
+            ports: &[7680],
+            ttl,
+            ..Default::default()
+        };
+        assert_eq!(model(firewalled(None)).unwrap(), "PC Windows");
+        assert_ne!(model(firewalled(Some(64))).unwrap(), "PC Windows");
+
         let netbios = |mac: Option<&str>| {
             Some(NetBios {
                 name: "PC-SALON".into(),
@@ -1272,7 +1340,17 @@ mod tests {
             ports: &[22],
             ..Default::default()
         };
-        assert_eq!(model(radxa).unwrap(), "Radxa");
+        assert_eq!(model(radxa).unwrap(), "Radxa ROCK 5B");
+        // Une adresse MAC aléatoire ne fait pas d'une carte un téléphone.
+        let silent = Evidence {
+            hostname: Some("rock-5c1"),
+            mac: "b2:00:00:00:00:01".parse().ok(),
+            ..Default::default()
+        };
+        let found = identify(&silent).unwrap();
+        assert_eq!((found.model.as_str(), found.kind), ("Radxa ROCK 5C", Computer));
+        assert_eq!(rock_model("rock-pi-4b").as_deref(), Some("Radxa ROCK Pi 4B"));
+        assert_eq!(rock_model("rock-5-itx"), None);
         let pages = page("radxa-zero3 - Proxmox Virtual Environment", "");
         assert_eq!(
             model(Evidence {

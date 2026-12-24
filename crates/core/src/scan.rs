@@ -16,8 +16,9 @@ use tokio::{net::TcpStream, sync::mpsc::UnboundedSender, time::timeout};
 
 use crate::{
     device::{Device, DeviceKind, Endpoint},
+    dns, hints,
     identify::{self, Evidence},
-    mdns::{self, Announce},
+    mdns,
     net::{self, IpRange},
     services, windows,
 };
@@ -153,6 +154,13 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let gateway = net::default_gateway().await;
+    // Le serveur qui distribue les adresses connaît le nom des appareils : souvent la passerelle,
+    // sinon un autre serveur DNS du réseau scanné.
+    let others = alive
+        .iter()
+        .filter(|(ip, ports)| ports.contains(&53) && gateway != Some(**ip));
+    let servers: Vec<Ipv4Addr> = gateway.into_iter().chain(others.map(|(ip, _)| *ip)).take(4).collect();
+    let lan_names = dns::reverse(&servers, &ips).await;
     let own: Vec<Ipv4Addr> = net::interfaces()?.iter().map(|i| i.net.addr()).collect();
     let total = alive.len();
     let mut devices = stream::iter(alive)
@@ -160,6 +168,7 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
             let (upnp, netbios, wsd, web) = (upnp.get(&ip), netbios.get(&ip), wsd.get(&ip), &web);
             // Derrière un routeur, seul NetBIOS donne encore l'adresse MAC.
             let mac = arp.get(&ip).copied().or(netbios.and_then(|n| n.mac));
+            let lan_name = lan_names.get(&ip).cloned();
             let (ttl, this_machine) = (ttl.get(&ip).copied(), own.contains(&ip));
             let announce = mdns.get(&ip).cloned().unwrap_or_default();
             async move {
@@ -179,11 +188,18 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     smb,
                     identify::media_model(ip, &ports, web),
                 );
-                let hostname = dns
-                    .or_else(|| hostname(&announce))
+                // Le nom choisi par l'appareil, sinon celui que le réseau lui connaît.
+                let announced = announce.hostname.clone();
+                let hostname = announced
+                    .clone()
+                    .filter(|name| !hints::is_random_name(name))
+                    .or(dns)
+                    .or(lan_name.filter(|name| !hints::is_random_name(name)))
+                    .or_else(|| announce.services.iter().find_map(|s| s.get("fn")))
                     .or_else(|| netbios.map(|n| n.name.clone()))
                     .or_else(|| smb.as_ref().map(|s| s.name.clone()).filter(|n| !n.is_empty()))
-                    .or_else(|| wsd.and_then(|w| w.name.clone()));
+                    .or_else(|| wsd.and_then(|w| w.name.clone()))
+                    .or(announced);
                 let evidence = Evidence {
                     gateway: gateway == Some(ip),
                     mac,
@@ -237,17 +253,6 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     }
     out.sort_by_key(|d| d.ip);
     Ok(out)
-}
-
-/// Nom d'hôte mDNS ; s'il n'est qu'un identifiant illisible, le nom donné par l'utilisateur.
-fn hostname(announce: &Announce) -> Option<String> {
-    let host = announce.hostname.clone()?;
-    let id = host.chars().filter(|c| c.is_ascii_hexdigit()).count();
-    if id < 32 {
-        return Some(host);
-    }
-    let friendly = announce.services.iter().find_map(|s| s.get("fn"));
-    Some(friendly.unwrap_or(host))
 }
 
 async fn ping_all(hosts: &[Ipv4Addr], progress: Option<&UnboundedSender<Progress>>) -> BTreeMap<Ipv4Addr, u8> {
@@ -308,7 +313,7 @@ async fn open_ports(
 async fn reverse_dns(ip: Ipv4Addr) -> Option<String> {
     let lookup = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&IpAddr::V4(ip)));
     let name = timeout(Duration::from_secs(2), lookup).await.ok()?.ok()?.ok()?;
-    (name.parse::<IpAddr>().is_err()).then(|| name.trim_end_matches('.').to_owned())
+    (name.parse::<IpAddr>().is_err()).then(|| dns::local_name(&name))
 }
 
 #[cfg(test)]

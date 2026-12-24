@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::device::{Device, DeviceKind, Mac};
-use crate::identify::is_probable;
+use crate::{hints::is_random_name, identify::precision};
 
 /// Équipements connus, conservés en JSON dans le dossier de données de l'utilisateur
 /// (ou dans `NETUTIL_DATA_DIR`).
@@ -87,12 +87,16 @@ impl Inventory {
                     let old = &mut self.devices[i];
                     old.ip = new.ip;
                     old.mac = new.mac.or(old.mac);
-                    old.hostname = new.hostname.or(old.hostname.take());
+                    // Un nom tiré au sort ne remplace pas un vrai nom.
+                    let random = new.hostname.as_deref().is_some_and(is_random_name);
+                    if !random || old.hostname.is_none() {
+                        old.hostname = new.hostname.or(old.hostname.take());
+                    }
                     old.vendor = new.vendor.or(old.vendor.take());
                     // Un téléphone en veille se tait : ne pas remplacer ce qu'il a dit de lui
-                    // auparavant par une supposition.
-                    let sure = |model: &Option<String>| model.as_deref().is_some_and(|m| !is_probable(m));
-                    if new.model.is_some() && (sure(&new.model) || !sure(&old.model)) {
+                    // auparavant par une étiquette plus vague.
+                    let (known, seen) = (precision(old.model.as_deref()), precision(new.model.as_deref()));
+                    if new.model.is_some() && seen >= known {
                         (old.model, old.clue, old.kind) = (new.model, new.clue, new.kind);
                     } else if old.model.is_none() && new.kind != DeviceKind::Unknown {
                         old.kind = new.kind;
@@ -201,6 +205,22 @@ mod tests {
         // L'iPhone dort pendant le scan suivant.
         inv.merge(vec![seen("Smartphone ou tablette (probable)")], &[]);
         assert_eq!(inv.devices[0].model.as_deref(), Some("iPhone 15"));
+    }
+
+    #[test]
+    fn a_random_name_never_replaces_a_real_one() {
+        let seen = |name: &str, model: &str| Device {
+            hostname: Some(name.into()),
+            model: Some(model.into()),
+            ..device("10.0.0.2", Some(A))
+        };
+        let mut inv = Inventory::default();
+        inv.merge(vec![seen("Android_AB12CD34", "Tablette Android")], &[]);
+        inv.merge(vec![seen("galaxy-tab-s7", "Samsung Galaxy Tab S7")], &[]);
+        inv.merge(vec![seen("Android_EF56AB78", "Tablette Android")], &[]);
+        let known = &inv.devices[0];
+        assert_eq!(known.hostname.as_deref(), Some("galaxy-tab-s7"));
+        assert_eq!(known.model.as_deref(), Some("Samsung Galaxy Tab S7"));
     }
 
     #[test]

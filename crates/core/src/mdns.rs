@@ -13,16 +13,15 @@ use anyhow::Result;
 use tokio::{net::UdpSocket, time::timeout};
 
 use crate::{
+    dns::{A, PTR, Record, SRV, TXT, parse, question, reverse_name},
     identify::clean,
     net::{self, IpRange},
 };
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
-const A: u16 = 1;
-const PTR: u16 = 12;
-const TXT: u16 = 16;
-const SRV: u16 = 33;
+/// Classe IN, avec demande de réponse directe.
+const CLASS: u16 = 0x8001;
 /// Liste des services d'un équipement ; les réponses sont ensuite suivies une à une.
 const CATALOG: &str = "_services._dns-sd._udp.local";
 /// Demandés d'emblée : tous les équipements ne tiennent pas la liste ci-dessus.
@@ -66,14 +65,6 @@ impl Service {
             (k.eq_ignore_ascii_case(key) && !v.trim().is_empty()).then(|| clean(v))
         })
     }
-}
-
-#[derive(Debug, PartialEq)]
-enum Record {
-    Ptr { name: String, target: String },
-    Srv { name: String, host: String },
-    Txt { name: String, entries: Vec<String> },
-    A { name: String, ip: Ipv4Addr },
 }
 
 /// Interroge les équipements `ips`. Le multicast ne sert que sur un réseau directement connecté.
@@ -126,7 +117,10 @@ async fn query(local: Option<Ipv4Addr>, ips: &[Ipv4Addr]) -> Result<HashMap<Ipv4
 
 async fn send(socket: &UdpSocket, to: Ipv4Addr, name: &str, kind: u16) {
     // Un équipement injoignable ne doit pas interrompre les autres questions.
-    socket.send_to(&question(name, kind), (IpAddr::V4(to), PORT)).await.ok();
+    socket
+        .send_to(&question(name, kind, CLASS), (IpAddr::V4(to), PORT))
+        .await
+        .ok();
 }
 
 #[derive(Debug)]
@@ -247,104 +241,6 @@ impl Answers {
     }
 }
 
-fn reverse_name(ip: Ipv4Addr) -> String {
-    let [a, b, c, d] = ip.octets();
-    format!("{d}.{c}.{b}.{a}.in-addr.arpa")
-}
-
-fn question(name: &str, kind: u16) -> Vec<u8> {
-    let mut packet = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    // Le nom d'un service peut contenir des points : il ne forme qu'une seule étiquette.
-    let (first, rest) = match name.split_once("._") {
-        Some((label, _)) if !name.starts_with('_') => (Some(label), &name[label.len() + 1..]),
-        _ => (None, name),
-    };
-    for label in first.into_iter().chain(rest.split('.')) {
-        let bytes = &label.as_bytes()[..label.len().min(63)];
-        packet.push(bytes.len() as u8);
-        packet.extend(bytes);
-    }
-    packet.push(0);
-    packet.extend(kind.to_be_bytes());
-    // Classe IN, avec demande de réponse directe.
-    packet.extend([0x80, 1]);
-    packet
-}
-
-fn u16_at(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]))
-}
-
-/// Lit un nom DNS, éventuellement compressé, et renvoie la position qui le suit.
-fn read_name(data: &[u8], mut at: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
-    let mut after = None;
-    // Borne les sauts : un paquet malveillant peut les faire boucler.
-    for _ in 0..64 {
-        let len = *data.get(at)? as usize;
-        if len == 0 {
-            return Some((labels.join("."), after.unwrap_or(at + 1)));
-        }
-        if len & 0xc0 == 0xc0 {
-            after.get_or_insert(at + 2);
-            at = (len & 0x3f) << 8 | *data.get(at + 1)? as usize;
-            continue;
-        }
-        labels.push(String::from_utf8_lossy(data.get(at + 1..at + 1 + len)?).into_owned());
-        at += 1 + len;
-    }
-    None
-}
-
-fn parse(data: &[u8]) -> Option<Vec<Record>> {
-    let mut at = 12;
-    for _ in 0..u16_at(data, 4)? {
-        at = read_name(data, at)?.1 + 4;
-    }
-    let count = u32::from(u16_at(data, 6)?) + u32::from(u16_at(data, 8)?) + u32::from(u16_at(data, 10)?);
-    let mut records = Vec::new();
-    for _ in 0..count {
-        let Some((name, next)) = read_name(data, at) else { break };
-        let (Some(kind), Some(len)) = (u16_at(data, next), u16_at(data, next + 8)) else {
-            break;
-        };
-        let start = next + 10;
-        at = start + usize::from(len);
-        let Some(content) = data.get(start..at) else { break };
-        match kind {
-            A if len == 4 => records.push(Record::A {
-                name,
-                ip: Ipv4Addr::new(content[0], content[1], content[2], content[3]),
-            }),
-            PTR => {
-                if let Some((target, _)) = read_name(data, start) {
-                    records.push(Record::Ptr { name, target });
-                }
-            }
-            SRV => {
-                if let Some((host, _)) = read_name(data, start + 6) {
-                    records.push(Record::Srv { name, host });
-                }
-            }
-            TXT => {
-                let (mut entries, mut rest) = (Vec::new(), content);
-                while let Some((&len, tail)) = rest.split_first() {
-                    let Some(entry) = tail.get(..usize::from(len)) else {
-                        break;
-                    };
-                    if len > 0 {
-                        entries.push(String::from_utf8_lossy(entry).into_owned());
-                    }
-                    rest = &tail[usize::from(len)..];
-                }
-                records.push(Record::Txt { name, entries });
-            }
-            _ => {}
-        }
-    }
-    Some(records)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,7 +250,7 @@ mod tests {
 
     /// Transforme une question en réponse à un enregistrement ; le nom y est compressé.
     fn reply(name: &str, kind: u16, content: &[u8]) -> Vec<u8> {
-        let mut packet = question(name, kind);
+        let mut packet = question(name, kind, CLASS);
         packet[7] = 1;
         packet.extend([0xc0, 12, 0, kind as u8, 0, 1, 0, 0, 0, 10, 0, content.len() as u8]);
         packet.extend(content);
@@ -410,7 +306,7 @@ mod tests {
 
     #[test]
     fn keeps_dots_in_service_names() {
-        let packet = question("M. Durand._airplay._tcp.local", TXT);
+        let packet = question("M. Durand._airplay._tcp.local", TXT, CLASS);
         assert_eq!(&packet[12..22], b"\x09M. Durand");
     }
 

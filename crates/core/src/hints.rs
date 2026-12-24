@@ -106,8 +106,67 @@ const NAME_WORDS: &[Rule] = &[
     ("tv", "Téléviseur", Media),
 ];
 
+/// Gammes suivies d'un numéro de modèle dans le nom donné d'usine : `pixel-11-pro`.
+const RANGES: &[(&str, &str)] = &[
+    ("pixel", "Google Pixel"),
+    ("galaxy", "Samsung Galaxy"),
+    ("redmi", "Xiaomi Redmi"),
+    ("poco", "Xiaomi Poco"),
+    ("oneplus", "OnePlus"),
+    ("xperia", "Sony Xperia"),
+    ("iphone", "iPhone"),
+];
+
+/// Modèle précis lu dans le nom (« Pixel-11-de-Léa » : Google Pixel 11).
+fn exact_model(plain: &str) -> Option<(String, DeviceKind)> {
+    const VARIANTS: [&str; 13] = [
+        "pro", "max", "plus", "ultra", "mini", "lite", "xl", "fold", "flip", "fe", "tab", "note", "pad",
+    ];
+    let words: Vec<&str> = plain.split('-').filter(|w| !w.is_empty()).collect();
+    let start = |range: &str| words.iter().position(|w| *w == range);
+    // Références Samsung : SM-X… et SM-T… pour les tablettes.
+    if let Some(at) = start("sm")
+        && let Some(code) = words
+            .get(at + 1)
+            .filter(|c| c.len() >= 4 && c.contains(char::is_numeric))
+    {
+        let what = if code.starts_with(['x', 't', 'p']) {
+            "Tablette"
+        } else {
+            "Smartphone"
+        };
+        return Some((format!("{what} Samsung SM-{}", code.to_uppercase()), Mobile));
+    }
+    let (at, brand) = RANGES.iter().find_map(|(range, brand)| Some((start(range)?, brand)))?;
+    let model: Vec<String> = words[at + 1..]
+        .iter()
+        .take_while(|w| VARIANTS.contains(w) || (w.len() <= 4 && w.contains(char::is_numeric)))
+        .map(|w| {
+            // « xl » et « s24 » s'écrivent en capitales, « 9a » non.
+            if ["xl", "fe"].contains(w) || w.starts_with(char::is_alphabetic) && w.contains(char::is_numeric) {
+                return w.to_uppercase();
+            }
+            let mut letters = w.chars();
+            letters
+                .next()
+                .map(|c| c.to_uppercase().chain(letters).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let numbered = model.iter().any(|w| w.contains(char::is_numeric));
+    numbered.then(|| (format!("{brand} {}", model.join(" ")), Mobile))
+}
+
+/// Nom tiré au sort : Android en change à chaque connexion, et d'autres appareils n'annoncent
+/// qu'un identifiant.
+pub fn is_random_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let android = lower.strip_prefix("android_").is_some_and(|id| id.len() == 8);
+    android || lower == "android" || name.chars().filter(char::is_ascii_hexdigit).count() >= 32
+}
+
 /// Type d'appareil déduit de son nom.
-pub fn from_name(name: &str) -> Option<(&'static str, DeviceKind)> {
+pub fn from_name(name: &str) -> Option<(String, DeviceKind)> {
     // « iPhone de Léa », « iPhone-de-Lea.lan » et « Leas_iPhone » se lisent de la même façon.
     let host = if name.contains(' ') {
         name
@@ -127,12 +186,15 @@ pub fn from_name(name: &str) -> Option<(&'static str, DeviceKind)> {
     ] {
         let default = plain.strip_prefix(prefix);
         if default.is_some_and(|id| id.len() == len && id.chars().all(char::is_alphanumeric)) {
-            return Some((label, Computer));
+            return Some((label.to_owned(), Computer));
         }
+    }
+    if let Some(exact) = exact_model(&plain) {
+        return Some(exact);
     }
     let part = NAME_PARTS.iter().find(|(p, ..)| plain.contains(p));
     let word = || NAME_WORDS.iter().find(|(w, ..)| plain.split('-').any(|t| t == *w));
-    part.or_else(word).map(|(_, label, kind)| (*label, *kind))
+    part.or_else(word).map(|(_, label, kind)| ((*label).to_owned(), *kind))
 }
 
 /// Marques dont la carte réseau indique le genre d'appareil. Seulement probable : un même
@@ -312,8 +374,8 @@ pub fn apple_model(id: &str) -> Option<(String, DeviceKind)> {
 mod tests {
     use super::*;
 
-    fn name(text: &str) -> &'static str {
-        from_name(text).map_or("", |(label, _)| label)
+    fn name(text: &str) -> String {
+        from_name(text).map_or(String::new(), |(label, _)| label)
     }
 
     #[test]
@@ -321,12 +383,25 @@ mod tests {
         assert_eq!(name("iPhone-de-Lea.local"), "iPhone");
         assert_eq!(name("Léa’s iPad"), "iPad");
         assert_eq!(name("Android_AB12CD34"), "Android (smartphone ou tablette)");
-        assert_eq!(name("Galaxy-Tab-S9"), "Tablette Samsung Galaxy Tab");
-        assert_eq!(name("Galaxy-S24.lan"), "Smartphone Samsung Galaxy");
+        assert_eq!(name("Galaxy-Tab-de-Lea"), "Tablette Samsung Galaxy Tab");
+        assert_eq!(name("Galaxy-Tab-S9-Ultra"), "Samsung Galaxy Tab S9 Ultra");
+        assert_eq!(name("Galaxy-S24.lan"), "Samsung Galaxy S24");
+        assert_eq!(name("SM-X710"), "Tablette Samsung SM-X710");
+        assert_eq!(name("pixel-11-pro.home"), "Google Pixel 11 Pro");
+        assert_eq!(name("Pixel-11-de-Lea"), "Google Pixel 11");
+        assert_eq!(name("Pixel 9a"), "Google Pixel 9a");
+        assert_eq!(name("Pixel-de-Lea"), "Smartphone Google Pixel");
         assert_eq!(name("DESKTOP-4F7K2QX"), "PC Windows");
         assert_eq!(name("LAPTOP-9ABCDEF1"), "PC portable Windows");
         assert_eq!(name("pc-salon.home"), "PC");
         assert_eq!(name("MacBook-Air-de-Paul"), "MacBook Air");
+    }
+
+    #[test]
+    fn spots_random_names() {
+        assert!(is_random_name("Android_AB12CD34"));
+        assert!(is_random_name("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(!is_random_name("pixel-11-pro") && !is_random_name("android9"));
     }
 
     #[test]

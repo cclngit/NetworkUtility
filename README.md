@@ -11,6 +11,8 @@ de commande, en Rust, pour macOS, Linux et Windows.
 - **Tout type de réseau** : l'identification croise mDNS, NetBIOS, SMB, UPnP, WS-Discovery, le ping,
   les noms d'hôte et les fabricants. Aucune box ni marque de routeur n'est requise. « (probable) »
   signale une déduction, quand l'appareil ne dit rien de lui-même.
+- **Vrais noms** : le scan demande aussi au DNS de la box ou du routeur le nom que chaque appareil
+  lui a donné (« Pixel-11-de-Lea »), même si votre ordinateur utilise un autre DNS.
 - **Matériel exact par SSH** : une carte Radxa, Orange Pi ou autre n'annonce souvent rien sur le
   réseau. « Identifier le matériel » lit son modèle sur la machine, sans rien modifier.
 - **Inventaire** persistant, qui suit un équipement par son adresse MAC quand son IP change.

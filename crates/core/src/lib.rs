@@ -3,6 +3,7 @@
 
 mod catalog;
 pub mod device;
+pub mod dns;
 mod hints;
 pub mod http;
 pub mod identify;
