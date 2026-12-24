@@ -1,0 +1,15 @@
+[package]
+name = "netutil-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "netutil"
+path = "src/main.rs"
+
+[dependencies]
+netutil-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+clap = { version = "4.6.10", features = ["derive", "env"] }

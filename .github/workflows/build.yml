@@ -1,0 +1,124 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Appelé par release.yml, avec le numéro de la version à construire.
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-universal, runner: macos-latest }
+          - { name: windows-x64, runner: windows-latest }
+          - { name: windows-arm64, runner: windows-11-arm }
+          # Ubuntu 22.04 : une glibc plus ancienne élargit la compatibilité des binaires.
+          - { name: linux-x64, runner: ubuntu-22.04 }
+          - { name: linux-arm64, runner: ubuntu-22.04-arm }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Numéro de version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: scripts/set-version.sh "$VERSION"
+
+      - name: Dépendances système (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libasound2-dev libfontconfig-dev libfreetype-dev \
+            libssl-dev libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      # La version vient de rust-toolchain.toml.
+      - name: Rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          if [ "$RUNNER_OS" = macOS ]; then
+            rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Format et Clippy
+        if: matrix.name == 'linux-x64'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked --release -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked --release ${{ runner.os == 'macOS' && '--target aarch64-apple-darwin' || '' }}
+
+      - name: Compilation (macOS universel)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --workspace --locked --release \
+            --target x86_64-apple-darwin --target aarch64-apple-darwin
+          app=dist/NetworkUtility.app/Contents
+          mkdir -p "$app/MacOS"
+          cp packaging/macos/Info.plist "$app/"
+          lipo -create -output "$app/MacOS/netutil-gui" target/{x86_64,aarch64}-apple-darwin/release/netutil-gui
+          lipo -create -output dist/netutil target/{x86_64,aarch64}-apple-darwin/release/netutil
+          # Signature ad hoc : obligatoire sur Apple Silicon, mais pas une notarisation.
+          codesign --force --sign - dist/netutil dist/NetworkUtility.app
+          lipo -info dist/netutil "$app/MacOS/netutil-gui"
+
+      - name: Compilation
+        if: runner.os != 'macOS'
+        run: |
+          cargo build --workspace --locked --release
+          mkdir dist
+          ext=${{ runner.os == 'Windows' && '.exe' || '' }}
+          cp "target/release/netutil$ext" "target/release/netutil-gui$ext" dist/
+
+      - name: Vérification du binaire
+        run: ./dist/netutil --version
+
+      # Une archive conserve les droits d'exécution, que les artefacts GitHub perdent.
+      - name: Archive
+        run: |
+          cp README.md dist/
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd dist && 7z a "../netutil-${{ matrix.name }}.zip" .)
+          else
+            tar -czf "netutil-${{ matrix.name }}.tar.gz" -C dist .
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netutil-${{ matrix.name }}
+          path: netutil-${{ matrix.name }}.*
+          if-no-files-found: error

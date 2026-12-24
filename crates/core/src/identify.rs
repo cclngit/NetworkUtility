@@ -1,0 +1,629 @@
+//! Reconnaissance du modèle ou du rôle d'un équipement.
+//!
+//! On ne lit que ce que l'équipement publie sans authentification : bannière SSH, page
+//! d'accueil web, description UPnP. Aucun identifiant n'est essayé. Sans indice net, le
+//! résultat est `None` : mieux vaut « inconnu » qu'une étiquette fausse.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr},
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use futures::future::join_all;
+use ipnet::Ipv4Net;
+use reqwest::{Client, Url, redirect::Policy};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpStream, UdpSocket},
+    time::timeout,
+};
+
+use crate::{
+    device::{DeviceKind, Mac},
+    net,
+};
+
+const MAX_PAGE: usize = 64 * 1024;
+/// Ports web interrogés, et s'ils parlent TLS.
+const WEB_PORTS: &[(u16, bool)] = &[
+    (80, false),
+    (443, true),
+    (8006, true),
+    (8007, true),
+    (8123, false),
+    (8080, false),
+    (8443, true),
+    (5001, true),
+    (5000, false),
+];
+
+/// Page d'accueil web la plus probable d'un équipement, d'après ses ports ouverts.
+pub fn web_url(ip: Ipv4Addr, ports: &[u16]) -> String {
+    match WEB_PORTS.iter().find(|(port, _)| ports.contains(port)) {
+        Some((443, _)) => format!("https://{ip}/"),
+        Some((port, tls)) if *port != 80 => format!("{}://{ip}:{port}/", if *tls { "https" } else { "http" }),
+        _ => format!("http://{ip}/"),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    pub title: String,
+    pub server: String,
+    /// Domaine annoncé par l'authentification HTTP ; contient souvent le modèle.
+    pub realm: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Upnp {
+    pub friendly_name: String,
+    pub manufacturer: String,
+    pub model: String,
+    /// Passerelle internet au sens UPnP.
+    pub gateway: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Evidence<'a> {
+    pub gateway: bool,
+    pub mac: Option<Mac>,
+    pub vendor: Option<&'a str>,
+    pub hostname: Option<&'a str>,
+    pub ports: &'a [u16],
+    pub ssh_banner: Option<String>,
+    pub pages: Vec<Page>,
+    pub upnp: Option<Upnp>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Identity {
+    pub model: String,
+    pub kind: DeviceKind,
+    pub clue: String,
+}
+
+use DeviceKind::{Computer, Iot, Network, Printer};
+
+/// Motifs cherchés (en minuscules) dans le titre, l'en-tête Server, le domaine et l'UPnP.
+/// L'ordre compte : le premier trouvé l'emporte.
+const PRODUCTS: &[(&str, &str, DeviceKind)] = &[
+    ("proxmox virtual environment", "Proxmox VE", Computer),
+    ("pve-api-daemon", "Proxmox VE", Computer),
+    ("proxmox backup server", "Proxmox Backup Server", Computer),
+    ("vmware esxi", "VMware ESXi", Computer),
+    ("home assistant", "Home Assistant", Iot),
+    ("synology", "NAS Synology", Computer),
+    ("diskstation", "NAS Synology", Computer),
+    ("qnap", "NAS QNAP", Computer),
+    ("truenas", "TrueNAS", Computer),
+    ("openmediavault", "NAS OpenMediaVault", Computer),
+    ("unraid", "Unraid", Computer),
+    ("pi-hole", "Pi-hole", Computer),
+    ("octoprint", "OctoPrint (imprimante 3D)", Printer),
+    ("freebox", "Box internet (Freebox)", Network),
+    ("livebox", "Box internet (Livebox)", Network),
+    ("bbox", "Box internet (Bbox)", Network),
+    ("sfr box", "Box internet (SFR)", Network),
+    ("neufbox", "Box internet (SFR)", Network),
+    ("fritz!box", "Box internet (FRITZ!Box)", Network),
+    ("internet-box", "Box internet (Swisscom)", Network),
+    ("internet box", "Box internet (Swisscom)", Network),
+    ("speedport", "Box internet (Speedport)", Network),
+    ("connect box", "Box internet (Connect Box)", Network),
+    ("opnsense", "Pare-feu OPNsense", Network),
+    ("pfsense", "Pare-feu pfSense", Network),
+    ("fortigate", "Pare-feu FortiGate", Network),
+    ("routeros", "Routeur MikroTik", Network),
+    ("openwrt", "Routeur OpenWrt", Network),
+    ("luci - ", "Routeur OpenWrt", Network),
+    ("unifi", "Ubiquiti UniFi", Network),
+    ("edgeos", "Ubiquiti EdgeOS", Network),
+    ("philips hue", "Pont Philips Hue", Iot),
+    ("hue bridge", "Pont Philips Hue", Iot),
+    ("shelly", "Shelly", Iot),
+    ("tasmota", "Tasmota", Iot),
+    ("sonos", "Sonos", Iot),
+    ("chromecast", "Chromecast", Iot),
+    ("roku", "Roku", Iot),
+];
+
+/// Bannières SSH : ce que le système dit de lui-même.
+const SSH_BANNERS: &[(&str, &str, DeviceKind)] = &[
+    ("rosssh", "Routeur MikroTik", Network),
+    ("ssh-2.0-cisco", "Équipement Cisco", Network),
+    ("raspbian", "Raspberry Pi", Computer),
+    ("openssh_for_windows", "PC Windows", Computer),
+    ("ubuntu", "Linux (Ubuntu)", Computer),
+    ("debian", "Linux (Debian)", Computer),
+    ("freebsd", "FreeBSD", Computer),
+];
+
+/// Fabricants dont le nom suffit à qualifier l'équipement.
+const VENDORS: &[(&str, &str, DeviceKind)] = &[
+    ("synology", "NAS Synology", Computer),
+    ("qnap", "NAS QNAP", Computer),
+    ("freebox", "Box internet (Freebox)", Network),
+    ("proxmox server", "Machine virtuelle Proxmox", Computer),
+    ("vmware", "Machine virtuelle VMware", Computer),
+    ("pcs systemtechnik", "Machine virtuelle VirtualBox", Computer),
+    ("sonos", "Sonos", Iot),
+    ("espressif", "Objet connecté (ESP)", Iot),
+    ("signify", "Éclairage Philips Hue", Iot),
+    ("philips lighting", "Éclairage Philips Hue", Iot),
+    ("nintendo", "Console Nintendo", Iot),
+    ("sony interactive", "PlayStation", Iot),
+];
+
+pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
+    let mut found = role(e);
+    // Le matériel complète le rôle : « Home Assistant · Raspberry Pi ».
+    let pi_clue = if e.vendor.is_some_and(|v| v.to_lowercase().contains("raspberry pi")) {
+        Some("fabricant de la carte réseau")
+    } else if e.hostname.is_some_and(|h| h.to_lowercase().starts_with("raspberrypi")) {
+        Some("nom d'hôte")
+    } else {
+        None
+    };
+    if let Some(clue) = pi_clue {
+        match &mut found {
+            Some(f) if f.model.starts_with("Linux") || f.model.starts_with("Raspberry Pi") => {
+                f.model = "Raspberry Pi".into();
+                f.clue = clue.into();
+            }
+            Some(f) => f.model += " · Raspberry Pi",
+            None => found = Some(identity("Raspberry Pi", Computer, clue)),
+        }
+    }
+    if e.gateway {
+        match &mut found {
+            Some(f) if f.model.starts_with("Box internet") => {}
+            Some(f) if f.kind == Network => f.model += " · passerelle",
+            Some(f) => {
+                f.model += " · passerelle";
+                f.kind = Network;
+            }
+            None => {
+                // Le fabricant aide à reconnaître la box quand elle ne dit rien d'elle-même.
+                let model = match e.vendor {
+                    Some(v) => format!("Box ou routeur ({})", clean(v)),
+                    None => "Box ou routeur".into(),
+                };
+                found = Some(identity(&model, Network, "passerelle par défaut du réseau"));
+            }
+        }
+    }
+    found
+}
+
+fn identity(model: &str, kind: DeviceKind, clue: &str) -> Identity {
+    Identity {
+        model: model.into(),
+        kind,
+        clue: clue.into(),
+    }
+}
+
+fn role(e: &Evidence<'_>) -> Option<Identity> {
+    let search = |table: &[(&str, &str, DeviceKind)], text: &str, clue: &str| {
+        let text = text.to_lowercase();
+        table
+            .iter()
+            .find(|(p, ..)| text.contains(p))
+            .map(|(_, model, kind)| identity(model, *kind, clue))
+    };
+
+    for page in &e.pages {
+        for (text, clue) in [
+            (&page.title, "titre de la page web"),
+            (&page.server, "serveur web"),
+            (&page.realm, "authentification web"),
+        ] {
+            if let Some(found) = search(PRODUCTS, text, &format!("{clue} : « {text} »")) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(u) = &e.upnp {
+        let text = format!("{} {} {}", u.manufacturer, u.model, u.friendly_name);
+        let clue = format!("UPnP : « {} »", text.trim());
+        if let Some(found) = search(PRODUCTS, &text, &clue) {
+            return Some(found);
+        }
+        // Description fournie par l'équipement lui-même.
+        let name = if u.model.is_empty() { &u.friendly_name } else { &u.model };
+        if !name.is_empty() {
+            let model = if name.to_lowercase().contains(&u.manufacturer.to_lowercase()) {
+                name.clone()
+            } else {
+                format!("{} {name}", u.manufacturer)
+            };
+            return Some(if u.gateway {
+                identity(&format!("Box internet ({model})"), Network, &clue)
+            } else {
+                identity(&model, DeviceKind::guess(e.ports, e.vendor), &clue)
+            });
+        }
+    }
+    let vendor = e.vendor.unwrap_or_default();
+    if let Some(found) = search(VENDORS, vendor, &format!("fabricant : {vendor}")) {
+        return Some(found);
+    }
+    if e.mac.is_some_and(|m| m.0[..3] == [0x52, 0x54, 0x00]) {
+        return Some(identity("Machine virtuelle QEMU/KVM", Computer, "préfixe MAC 52:54:00"));
+    }
+    if let Some(banner) = &e.ssh_banner
+        && let Some(found) = search(SSH_BANNERS, banner, &format!("bannière SSH : « {banner} »"))
+    {
+        return Some(found);
+    }
+    let has = |port: u16| e.ports.contains(&port);
+    if has(62078) {
+        return Some(identity(
+            "iPhone ou iPad",
+            Computer,
+            "port 62078 (synchronisation Apple)",
+        ));
+    }
+    if has(8009) && has(8008) {
+        return Some(identity("Appareil Google Cast", Iot, "ports 8008 et 8009"));
+    }
+    if has(3389) && has(445) {
+        return Some(identity("PC Windows", Computer, "ports 445 et 3389"));
+    }
+    if has(9100) {
+        let model = if vendor.is_empty() {
+            "Imprimante".into()
+        } else {
+            format!("Imprimante ({})", clean(vendor))
+        };
+        return Some(identity(&model, Printer, "port 9100 (impression)"));
+    }
+    None
+}
+
+/// Texte venu du réseau : une ligne, sans caractère de contrôle, de longueur raisonnable.
+fn clean(text: &str) -> String {
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// Contenu de la première balise `name`, sans analyse complète du document.
+fn tag(text: &str, name: &str) -> String {
+    // ASCII seulement : les positions restent valables dans le texte d'origine.
+    let lower = text.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    let find = || {
+        let mut from = 0;
+        loop {
+            let open = from + lower[from..].find(&format!("<{name}"))? + 1 + name.len();
+            if lower[open..].starts_with(['>', ' ', '\n', '\t', '\r']) {
+                let start = open + lower[open..].find('>')? + 1;
+                let end = start + lower[start..].find("</")?;
+                return Some(clean(&text[start..end]));
+            }
+            from = open;
+        }
+    };
+    find().unwrap_or_default()
+}
+
+/// Client réservé à la lecture anonyme de pages : il accepte les certificats auto-signés, car
+/// rien de confidentiel n'est envoyé, et ne suit une redirection que vers le même équipement.
+pub fn web_client() -> Result<Client> {
+    let same_host = Policy::custom(|attempt| {
+        let origin = attempt.previous().first().and_then(|u| u.host_str().map(str::to_owned));
+        if attempt.previous().len() <= 3 && attempt.url().host_str().map(str::to_owned) == origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(2))
+        .redirect(same_host)
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()?)
+}
+
+async fn read_limited(mut response: reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX_PAGE
+        && let Ok(Some(chunk)) = response.chunk().await
+    {
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn fetch_page(client: &Client, url: String) -> Option<Page> {
+    let response = client.get(url).send().await.ok()?;
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(clean)
+            .unwrap_or_default()
+    };
+    let (server, realm) = (header("server"), header("www-authenticate"));
+    let body = read_limited(response).await;
+    Some(Page {
+        title: tag(&body, "title"),
+        server,
+        realm,
+    })
+}
+
+async fn ssh_banner(ip: Ipv4Addr) -> Option<String> {
+    let read = async {
+        let mut stream = TcpStream::connect((ip, 22)).await.ok()?;
+        let mut buf = [0; 256];
+        let n = stream.read(&mut buf).await.ok()?;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let line = text.lines().find(|l| l.starts_with("SSH-"))?;
+        Some(clean(line))
+    };
+    timeout(Duration::from_secs(2), read).await.ok()?
+}
+
+/// Relève la bannière SSH et les pages d'accueil des ports ouverts.
+pub async fn collect(ip: Ipv4Addr, ports: &[u16], client: &Client) -> (Option<String>, Vec<Page>) {
+    let pages = WEB_PORTS
+        .iter()
+        .filter(|(port, _)| ports.contains(port))
+        .map(|(port, tls)| {
+            fetch_page(
+                client,
+                format!("{}://{ip}:{port}/", if *tls { "https" } else { "http" }),
+            )
+        });
+    let banner = async {
+        if ports.contains(&22) {
+            ssh_banner(ip).await
+        } else {
+            None
+        }
+    };
+    let (banner, pages) = tokio::join!(banner, join_all(pages));
+    (banner, pages.into_iter().flatten().collect())
+}
+
+/// Interroge les équipements UPnP du réseau local (box, téléviseurs, enceintes, NAS…).
+/// Sans effet si le réseau scanné n'est pas directement connecté.
+pub async fn upnp_devices(network: Ipv4Net) -> HashMap<Ipv4Addr, Upnp> {
+    let local = net::interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|i| i.net.contains(&network) || network.contains(&i.net.trunc()));
+    let Some(local) = local else { return HashMap::new() };
+    let locations = ssdp_search(local.net.addr()).await.unwrap_or_default();
+    let Ok(client) = web_client() else {
+        return HashMap::new();
+    };
+    let described = locations
+        .into_iter()
+        .filter(|(ip, _)| network.contains(ip))
+        .map(|(ip, url)| {
+            let client = &client;
+            async move { Some((ip, describe(client, url).await?)) }
+        });
+    join_all(described).await.into_iter().flatten().collect()
+}
+
+async fn ssdp_search(local: Ipv4Addr) -> Result<HashMap<Ipv4Addr, Url>> {
+    const QUERY: &str = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n\
+                         MX: 1\r\nST: upnp:rootdevice\r\n\r\n";
+    let socket = UdpSocket::bind((local, 0)).await?;
+    // Deux envois : UDP ne garantit pas la livraison.
+    for _ in 0..2 {
+        socket
+            .send_to(QUERY.as_bytes(), (Ipv4Addr::new(239, 255, 255, 250), 1900))
+            .await?;
+    }
+    let mut found = HashMap::new();
+    let mut buf = [0; 2048];
+    let end = Instant::now() + Duration::from_millis(2500);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let Ok(received) = timeout(left, socket.recv_from(&mut buf)).await else {
+            break;
+        };
+        let (n, from) = received?;
+        if let IpAddr::V4(ip) = from.ip()
+            && let Some(url) = location(&String::from_utf8_lossy(&buf[..n]), ip)
+            && found.len() < 256
+        {
+            found.entry(ip).or_insert(url);
+        }
+    }
+    Ok(found)
+}
+
+/// Adresse de la description, seulement si elle se trouve sur l'équipement qui répond.
+fn location(reply: &str, from: Ipv4Addr) -> Option<Url> {
+    let line = reply
+        .lines()
+        .find(|l| l.get(..9).is_some_and(|h| h.eq_ignore_ascii_case("location:")))?;
+    let url: Url = line[9..].trim().parse().ok()?;
+    (url.scheme() == "http" && url.host_str() == Some(&from.to_string())).then_some(url)
+}
+
+async fn describe(client: &Client, url: Url) -> Option<Upnp> {
+    let xml = read_limited(client.get(url).send().await.ok()?.error_for_status().ok()?).await;
+    Some(parse_description(&xml))
+}
+
+fn parse_description(xml: &str) -> Upnp {
+    Upnp {
+        friendly_name: tag(xml, "friendlyName"),
+        manufacturer: tag(xml, "manufacturer"),
+        model: tag(xml, "modelName"),
+        gateway: tag(xml, "deviceType").contains("InternetGatewayDevice"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(title: &str, server: &str) -> Vec<Page> {
+        vec![Page {
+            title: title.into(),
+            server: server.into(),
+            realm: String::new(),
+        }]
+    }
+
+    fn model(e: Evidence<'_>) -> Option<String> {
+        identify(&e).map(|i| i.model)
+    }
+
+    #[test]
+    fn recognises_common_devices() {
+        let title = "pve1 - Proxmox Virtual Environment";
+        assert_eq!(
+            model(Evidence {
+                pages: page(title, "pve-api-daemon/3.0"),
+                ..Default::default()
+            })
+            .unwrap(),
+            "Proxmox VE"
+        );
+        let pi = Some("Raspberry Pi Trading Ltd");
+        assert_eq!(
+            model(Evidence {
+                vendor: pi,
+                ..Default::default()
+            })
+            .unwrap(),
+            "Raspberry Pi"
+        );
+        let debian = Some("SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3".to_owned());
+        assert_eq!(
+            model(Evidence {
+                vendor: pi,
+                ssh_banner: debian.clone(),
+                ..Default::default()
+            })
+            .unwrap(),
+            "Raspberry Pi"
+        );
+        assert_eq!(
+            model(Evidence {
+                ssh_banner: debian,
+                ..Default::default()
+            })
+            .unwrap(),
+            "Linux (Debian)"
+        );
+        assert_eq!(
+            model(Evidence {
+                vendor: pi,
+                pages: page("Home Assistant", ""),
+                ..Default::default()
+            })
+            .unwrap(),
+            "Home Assistant · Raspberry Pi"
+        );
+        assert_eq!(
+            model(Evidence {
+                vendor: Some("Proxmox Server Solutions GmbH"),
+                ..Default::default()
+            })
+            .unwrap(),
+            "Machine virtuelle Proxmox"
+        );
+    }
+
+    #[test]
+    fn recognises_the_internet_box() {
+        let livebox = Evidence {
+            gateway: true,
+            pages: page("Livebox", ""),
+            ..Default::default()
+        };
+        assert_eq!(model(livebox).unwrap(), "Box internet (Livebox)");
+        let silent = Evidence {
+            gateway: true,
+            vendor: Some("Sagemcom Broadband SAS"),
+            ..Default::default()
+        };
+        assert_eq!(model(silent).unwrap(), "Box ou routeur (Sagemcom Broadband SAS)");
+        let pfsense = Evidence {
+            gateway: true,
+            pages: page("pfSense - Login", "nginx"),
+            ..Default::default()
+        };
+        assert_eq!(model(pfsense).unwrap(), "Pare-feu pfSense · passerelle");
+    }
+
+    #[test]
+    fn stays_silent_without_a_clear_clue() {
+        assert_eq!(identify(&Evidence::default()), None);
+        let vague = Evidence {
+            ports: &[80, 443, 8006],
+            pages: page("Login", "nginx"),
+            ..Default::default()
+        };
+        assert_eq!(identify(&vague), None);
+    }
+
+    #[test]
+    fn reads_upnp_descriptions() {
+        let xml = "<root><device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>\
+                   <friendlyName>Ma box</friendlyName><manufacturer>ACME &amp; Co</manufacturer>\
+                   <modelName>X\u{1b}[31m1</modelName></device></root>";
+        let upnp = parse_description(xml);
+        assert!(upnp.gateway);
+        assert_eq!(upnp.manufacturer, "ACME & Co");
+        assert!(!upnp.model.contains('\u{1b}'));
+        assert_eq!(
+            model(Evidence {
+                upnp: Some(upnp),
+                ..Default::default()
+            })
+            .unwrap(),
+            "Box internet (ACME & Co X [31m1)"
+        );
+    }
+
+    #[test]
+    fn suggests_the_open_web_port() {
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        assert_eq!(web_url(ip, &[22, 443]), "https://10.0.0.1/");
+        assert_eq!(web_url(ip, &[22, 8006]), "https://10.0.0.1:8006/");
+        assert_eq!(web_url(ip, &[5000, 8080]), "http://10.0.0.1:8080/");
+        assert_eq!(web_url(ip, &[]), "http://10.0.0.1/");
+    }
+
+    #[test]
+    fn extracts_tags() {
+        assert_eq!(
+            tag("<HTML><titlebar>x</titlebar><Title lang=fr>\n É Box </TITLE>", "title"),
+            "É Box"
+        );
+        assert_eq!(tag("<title>jamais fermé", "title"), "");
+    }
+
+    #[test]
+    fn ignores_upnp_locations_on_another_host() {
+        let from = Ipv4Addr::new(192, 168, 1, 1);
+        let reply = |host: &str| format!("HTTP/1.1 200 OK\r\nLOCATION: http://{host}:5000/d.xml\r\n\r\n");
+        assert!(location(&reply("192.168.1.1"), from).is_some());
+        assert!(location(&reply("192.168.1.2"), from).is_none());
+    }
+}

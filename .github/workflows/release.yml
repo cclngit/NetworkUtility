@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to increase
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          version=$(scripts/next-version.sh "$BUMP")
+          [ -n "$version" ]
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Notes et sommes de contrôle
+        run: |
+          scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum netutil-* > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
+      - name: Commit de version et tag
+        run: |
+          scripts/set-version.sh "$VERSION"
+          DATE=$(date -u +%F) perl -pi -e 's/^## Unreleased$/## Unreleased\n\n## $ENV{VERSION} - $ENV{DATE}/' CHANGELOG.md
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "Release v$VERSION"
+          git tag -a "v$VERSION" -m "NetworkUtility $VERSION"
+          # Tout ou rien : si main a avancé pendant la compilation, relancer la release.
+          git push --atomic origin HEAD:main "v$VERSION"
+      - name: Release GitHub
+        run: |
+          gh release create "v$VERSION" "$RUNNER_TEMP"/dist/* --verify-tag \
+            --title "NetworkUtility $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

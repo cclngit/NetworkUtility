@@ -1,0 +1,14 @@
+[package]
+name = "netutil-gui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+netutil-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+gpui-kit = "1"
+
+[features]
+# Pilotage de l'interface pour les tests (clics, captures) ; ne pas distribuer avec.
+driver = ["gpui-kit/driver"]
