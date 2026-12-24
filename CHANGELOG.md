@@ -5,6 +5,11 @@ that section as release notes, then moves it under the new version number.
 
 ## Unreleased
 
+### Changed
+
+- The version number is now part of every file name: the downloads, the desktop app and the
+  command-line tool (for example `netutil-0.1.1-windows-x64.zip` and `netutil-gui-0.1.1.exe`).
+
 ## 0.1.0 - 2026-12-24
 
 First release of NetworkUtility, a desktop app and command-line tool to discover, identify and

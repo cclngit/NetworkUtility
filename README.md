@@ -33,6 +33,7 @@ cargo test --workspace
 
 Sous Linux, voir les paquets système dans `.github/workflows/build.yml`. Ce workflow produit les
 binaires macOS universel, Windows x64 et Arm, Linux x64 et Arm (onglet Actions, « Artifacts »).
+Leur nom contient le numéro de version, par exemple `netutil-gui-0.1.1.exe`.
 Ils ne sont pas signés par un certificat : macOS et Windows affichent un avertissement.
 
 ## Publier une version

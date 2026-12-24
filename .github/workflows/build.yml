@@ -104,21 +104,11 @@ jobs:
           ext=${{ runner.os == 'Windows' && '.exe' || '' }}
           cp "target/release/netutil$ext" "target/release/netutil-gui$ext" dist/
 
-      - name: Vérification du binaire
-        run: ./dist/netutil --version
-
-      # Une archive conserve les droits d'exécution, que les artefacts GitHub perdent.
       - name: Archive
-        run: |
-          cp README.md LICENSE dist/
-          if [ "$RUNNER_OS" = Windows ]; then
-            (cd dist && 7z a "../netutil-${{ matrix.name }}.zip" .)
-          else
-            tar -czf "netutil-${{ matrix.name }}.tar.gz" -C dist .
-          fi
+        run: scripts/package.sh "${{ matrix.name }}"
 
       - uses: actions/upload-artifact@v7
         with:
           name: netutil-${{ matrix.name }}
-          path: netutil-${{ matrix.name }}.*
+          path: netutil-*-${{ matrix.name }}.*
           if-no-files-found: error

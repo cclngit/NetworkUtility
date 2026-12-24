@@ -19,18 +19,19 @@ if [ -n "$previous" ]; then
   git log --no-merges --invert-grep --grep='^Release v' --pretty='- %s (%h)' "$previous..HEAD"
   echo
 fi
-cat <<'NOTES'
+sed "s/@VERSION@/$version/" <<'NOTES'
 ## Downloads
 
-Each archive contains the desktop app and the `netutil` command-line tool.
+Each archive contains the desktop app and the `netutil` command-line tool, both
+with the version number in their names.
 
 | Platform | File |
 | --- | --- |
-| macOS 11+ (Apple Silicon and Intel) | `netutil-macos-universal.tar.gz` |
-| Windows x64 | `netutil-windows-x64.zip` |
-| Windows Arm | `netutil-windows-arm64.zip` |
-| Linux x64 | `netutil-linux-x64.tar.gz` |
-| Linux Arm | `netutil-linux-arm64.tar.gz` |
+| macOS 11+ (Apple Silicon and Intel) | `netutil-@VERSION@-macos-universal.tar.gz` |
+| Windows x64 | `netutil-@VERSION@-windows-x64.zip` |
+| Windows Arm | `netutil-@VERSION@-windows-arm64.zip` |
+| Linux x64 | `netutil-@VERSION@-linux-x64.tar.gz` |
+| Linux Arm | `netutil-@VERSION@-linux-arm64.tar.gz` |
 
 Verify your download against `SHA256SUMS.txt`.
 
