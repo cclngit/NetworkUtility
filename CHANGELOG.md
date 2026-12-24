@@ -5,6 +5,8 @@ that section as release notes, then moves it under the new version number.
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-24
+
 ### Changed
 
 - The version number is now part of every file name: the downloads, the desktop app and the
