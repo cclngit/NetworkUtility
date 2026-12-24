@@ -5,6 +5,8 @@ that section as release notes, then moves it under the new version number.
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-24
+
 First release of NetworkUtility, a desktop app and command-line tool to discover, identify and
 manage the devices on your network.
 
