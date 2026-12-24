@@ -4,9 +4,13 @@ Découvrir, identifier et piloter les équipements d'un réseau : interface grap
 de commande, en Rust, pour macOS, Linux et Windows.
 
 - **Scan** sans droits administrateur : connexions TCP, table ARP, DNS inverse, UPnP.
-- **Identification** : box internet, Proxmox, Raspberry Pi, NAS, pare-feu, objets connectés, et
-  applications homelab ou agents IA (Jellyfin, Home Assistant, Ollama, Paperclip, OpenClaw…). Tous
-  les services d'une même machine sont listés, port par port.
+- **Identification** : smartphones, tablettes, PC, Mac, téléviseurs, box internet, Proxmox,
+  Raspberry Pi, NAS, pare-feu, objets connectés, et applications homelab ou agents IA (Jellyfin,
+  Home Assistant, Ollama, Paperclip, OpenClaw…). Tous les services d'une même machine sont listés,
+  port par port.
+- **Tout type de réseau** : l'identification croise mDNS, NetBIOS, SMB, UPnP, WS-Discovery, le ping,
+  les noms d'hôte et les fabricants. Aucune box ni marque de routeur n'est requise. « (probable) »
+  signale une déduction, quand l'appareil ne dit rien de lui-même.
 - **Matériel exact par SSH** : une carte Radxa, Orange Pi ou autre n'annonce souvent rien sur le
   réseau. « Identifier le matériel » lit son modèle sur la machine, sans rien modifier.
 - **Inventaire** persistant, qui suit un équipement par son adresse MAC quand son IP change.
@@ -74,6 +78,9 @@ Les écritures SNMP et HTTP demandent confirmation (`--yes` pour les scripts).
 - La recherche de mises à jour interroge GitHub, sur demande ou au démarrage si vous l'activez.
   Rien n'est téléchargé ni installé automatiquement.
 - SNMP v2c n'est pas chiffré ; SNMP v3 n'est pas pris en charge.
+- Derrière un routeur ou dans un autre VLAN, le scan reste possible, mais UPnP et WS-Discovery ne
+  passent pas et l'adresse MAC est souvent inconnue : l'identification y est moins précise.
+- Un appareil éteint, hors du Wi-Fi ou en veille profonde n'apparaît pas. Seul IPv4 est scanné.
 - Un scan est limité à 4096 adresses, et aux adresses privées sauf `--allow-public` (CLI).
 
 ## Organisation

@@ -1,8 +1,14 @@
-use std::{collections::HashMap, fmt, net::Ipv4Addr, str::FromStr};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    net::{Ipv4Addr, SocketAddrV4},
+    str::FromStr,
+};
 
 use anyhow::{Result, bail};
 use ipnet::Ipv4Net;
-use tokio::process::Command;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::{net::UdpSocket, process::Command};
 
 use crate::device::Mac;
 
@@ -31,6 +37,34 @@ pub fn interfaces() -> Result<Vec<Interface>> {
         }
     }
     Ok(list)
+}
+
+/// Adresse de cette machine sur le réseau de `range`. `None` s'il faut passer par un routeur :
+/// le multicast et la table ARP n'y servent alors à rien.
+pub fn local_address(range: &IpRange) -> Option<Ipv4Addr> {
+    let list = interfaces().unwrap_or_default();
+    list.iter().find(|i| range.overlaps(i.net)).map(|i| i.net.addr())
+}
+
+/// Socket UDP. Avec `local`, le multicast part par cette interface, même s'il y en a plusieurs.
+pub(crate) fn udp_socket(local: Option<Ipv4Addr>) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let address = SocketAddrV4::new(local.unwrap_or(Ipv4Addr::UNSPECIFIED), 0);
+    socket.bind(&address.into())?;
+    if let Some(local) = local {
+        socket.set_multicast_if_v4(&local)?;
+    }
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Commande système arrêtée avec sa tâche, et sans fenêtre de console sous Windows.
+pub(crate) fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
 }
 
 /// Réseau proposé par défaut : celui qui porte la route par défaut, sinon la première interface.
@@ -171,7 +205,7 @@ pub async fn arp_table() -> HashMap<Ipv4Addr, Mac> {
         return parse_arp(&std::fs::read_to_string("/proc/net/arp").unwrap_or_default());
     }
     let arg = if cfg!(windows) { "-a" } else { "-an" };
-    match Command::new("arp").arg(arg).kill_on_drop(true).output().await {
+    match command("arp").arg(arg).output().await {
         Ok(out) => parse_arp(&String::from_utf8_lossy(&out.stdout)),
         Err(_) => HashMap::new(),
     }

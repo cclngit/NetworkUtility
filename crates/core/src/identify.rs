@@ -1,8 +1,8 @@
 //! Reconnaissance du modèle ou du rôle d'un équipement.
 //!
 //! On ne lit que ce que l'équipement publie sans authentification : bannière SSH, page
-//! d'accueil web, description UPnP. Aucun identifiant n'est essayé. Sans indice net, le
-//! résultat est `None` : mieux vaut « inconnu » qu'une étiquette fausse.
+//! d'accueil web, descriptions UPnP et mDNS, noms NetBIOS et SMB. Aucun identifiant n'est essayé.
+//! Une déduction fragile porte la mention « probable ».
 
 use std::{
     collections::HashMap,
@@ -13,16 +13,15 @@ use std::{
 use anyhow::Result;
 use futures::{StreamExt, future::join_all, stream};
 use reqwest::{Client, Url, redirect::Policy};
-use tokio::{
-    io::AsyncReadExt,
-    net::{TcpStream, UdpSocket},
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 
 use crate::{
     device::{DeviceKind, Endpoint, Mac},
+    hints,
+    mdns::{Announce, Service},
     net::{self, IpRange},
     services::{self, SERVICES, SOFTWARE, Web},
+    windows::{self, NetBios, Smb, Wsd},
 };
 
 const MAX_PAGE: usize = 64 * 1024;
@@ -66,6 +65,8 @@ pub struct Upnp {
     pub model: String,
     /// Passerelle internet au sens UPnP.
     pub gateway: bool,
+    /// Téléviseur, enceinte ou autre lecteur.
+    pub media: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,8 +79,15 @@ pub struct Evidence<'a> {
     pub ssh_banner: Option<String>,
     pub pages: Vec<Page>,
     pub upnp: Option<Upnp>,
-    /// Modèle annoncé par mDNS.
-    pub mdns_model: Option<String>,
+    pub mdns: Announce,
+    pub netbios: Option<NetBios>,
+    pub smb: Option<Smb>,
+    pub wsd: Option<Wsd>,
+    pub ttl: Option<u8>,
+    /// Modèle lu dans l'API publique d'un téléviseur ou d'un Chromecast.
+    pub media_model: Option<String>,
+    /// La machine qui exécute ce programme.
+    pub this_machine: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +97,15 @@ pub struct Identity {
     pub clue: String,
 }
 
-use DeviceKind::{Computer, Iot, Network, Printer};
+use DeviceKind::{Computer, Iot, Media, Mobile, Network, Printer};
+
+/// Fin des étiquettes déduites d'indices fragiles ; un scan ultérieur ne les préfère jamais à
+/// une identification sûre.
+const PROBABLE: &str = " (probable)";
+
+pub(crate) fn is_probable(model: &str) -> bool {
+    model.ends_with(PROBABLE)
+}
 
 /// Motifs cherchés (en minuscules) dans le titre, l'en-tête Server, le domaine et l'UPnP.
 /// L'ordre compte : le premier trouvé l'emporte.
@@ -129,9 +145,9 @@ const PRODUCTS: &[(&str, &str, DeviceKind)] = &[
     ("hue bridge", "Pont Philips Hue", Iot),
     ("shelly", "Shelly", Iot),
     ("tasmota", "Tasmota", Iot),
-    ("sonos", "Sonos", Iot),
-    ("chromecast", "Chromecast", Iot),
-    ("roku", "Roku", Iot),
+    ("sonos", "Sonos", Media),
+    ("chromecast", "Chromecast", Media),
+    ("roku", "Roku", Media),
 ];
 
 /// Bannières SSH : ce que le système dit de lui-même.
@@ -153,16 +169,19 @@ const VENDORS: &[(&str, &str, DeviceKind)] = &[
     ("proxmox server", "Machine virtuelle Proxmox", Computer),
     ("vmware", "Machine virtuelle VMware", Computer),
     ("pcs systemtechnik", "Machine virtuelle VirtualBox", Computer),
-    ("sonos", "Sonos", Iot),
+    ("sonos", "Sonos", Media),
     ("espressif", "Objet connecté (ESP)", Iot),
     ("signify", "Éclairage Philips Hue", Iot),
     ("philips lighting", "Éclairage Philips Hue", Iot),
-    ("nintendo", "Console Nintendo", Iot),
-    ("sony interactive", "PlayStation", Iot),
+    ("nintendo", "Console Nintendo", Media),
+    ("sony interactive", "PlayStation", Media),
 ];
 
 /// Logiciel reconnu sur une page, et s'il s'agit d'un outil IA.
 fn page_software(page: &Page) -> Option<(&'static str, bool)> {
+    if page.server.starts_with("AirTunes") {
+        return None;
+    }
     let text = format!("{} | {} | {} | {}", page.title, page.server, page.realm, page.text).to_lowercase();
     let named = SOFTWARE.iter().find(|(word, ..)| services::contains_word(&text, word));
     named
@@ -186,6 +205,9 @@ fn software(pages: &[Page]) -> Vec<(&'static str, bool)> {
 pub fn endpoints(ports: &[u16], pages: &[Page]) -> Vec<Endpoint> {
     let name = |port: u16| {
         let page = pages.iter().find(|p| p.port == port)?;
+        if page.server.starts_with("AirTunes") {
+            return Some(("AirPlay".to_owned(), true));
+        }
         let product = || {
             let text = format!("{} | {} | {}", page.title, page.server, page.realm).to_lowercase();
             PRODUCTS
@@ -256,7 +278,7 @@ pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
     let services = software(&e.pages);
     let generic = found
         .as_ref()
-        .is_none_or(|f| f.model.starts_with("Linux") || f.model == "FreeBSD");
+        .is_none_or(|f| f.model.starts_with("Linux") || f.model == "FreeBSD" || is_probable(&f.model));
     if generic && !services.is_empty() {
         let role = if services.iter().any(|(_, ai)| *ai) {
             "Serveur IA"
@@ -273,7 +295,7 @@ pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
     // Le matériel complète le rôle : « Home Assistant · Raspberry Pi ».
     if let Some((board, clue)) = board(e) {
         match &mut found {
-            Some(f) if f.model.starts_with("Linux") || f.model.starts_with(board) => {
+            Some(f) if f.model.starts_with("Linux") || f.model.starts_with(board) || is_probable(&f.model) => {
                 f.model = board.into();
                 f.clue = clue;
             }
@@ -287,22 +309,38 @@ pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
     if e.gateway {
         match &mut found {
             Some(f) if f.model.starts_with("Box internet") => {}
+            Some(f) if is_probable(&f.model) => *f = router(e),
             Some(f) if f.kind == Network => f.model += " · passerelle",
             Some(f) => {
                 f.model += " · passerelle";
                 f.kind = Network;
             }
-            None => {
-                // Le fabricant aide à reconnaître la box quand elle ne dit rien d'elle-même.
-                let model = match e.vendor {
-                    Some(v) => format!("Box ou routeur ({})", clean(v)),
-                    None => "Box ou routeur".into(),
-                };
-                found = Some(identity(&model, Network, "passerelle par défaut du réseau"));
-            }
+            None => found = Some(router(e)),
         }
     }
+    if e.this_machine {
+        let mut this = found.unwrap_or_else(|| {
+            let system = match std::env::consts::OS {
+                "macos" => "Mac",
+                "windows" => "PC Windows",
+                _ => "PC Linux",
+            };
+            identity(system, Computer, "")
+        });
+        this.clue = format!("cet ordinateur ; {}", this.clue);
+        this.clue = this.clue.trim_end_matches(" ; ").to_owned();
+        found = Some(this);
+    }
     found
+}
+
+fn router(e: &Evidence<'_>) -> Identity {
+    // Le fabricant aide à reconnaître la box quand elle ne dit rien d'elle-même.
+    let model = match e.vendor {
+        Some(v) => format!("Box ou routeur ({})", clean(v)),
+        None => "Box ou routeur".into(),
+    };
+    identity(&model, Network, "passerelle par défaut du réseau")
 }
 
 fn identity(model: &str, kind: DeviceKind, clue: &str) -> Identity {
@@ -339,6 +377,15 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
         if let Some(found) = search(PRODUCTS, &text, &clue) {
             return Some(found);
         }
+    }
+    if let Some(model) = &e.media_model {
+        return Some(identity(model, Media, "API publique de l'appareil"));
+    }
+    if let Some(found) = announced(&e.mdns) {
+        return Some(found);
+    }
+    if let Some(u) = &e.upnp {
+        let clue = format!("UPnP : « {} {} »", u.manufacturer, u.model);
         // Description fournie par l'équipement lui-même.
         let name = if u.model.is_empty() { &u.friendly_name } else { &u.model };
         if !name.is_empty() {
@@ -350,14 +397,22 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
             return Some(if u.gateway {
                 identity(&format!("Box internet ({model})"), Network, &clue)
             } else {
-                identity(&model, DeviceKind::guess(e.ports, e.vendor), &clue)
+                let kind = if u.media {
+                    Media
+                } else {
+                    DeviceKind::guess(e.ports, e.vendor)
+                };
+                identity(&model, kind, &clue)
             });
         }
     }
-    if let Some(model) = &e.mdns_model {
-        let clue = format!("mDNS : « {model} »");
-        let known = search(PRODUCTS, model, &clue);
-        return known.or_else(|| Some(identity(model, DeviceKind::guess(e.ports, e.vendor), &clue)));
+    if let Some(found) = windows_pc(e) {
+        return Some(found);
+    }
+    for name in names(e) {
+        if let Some((model, kind)) = hints::from_name(name) {
+            return Some(identity(model, kind, &format!("nom de l'appareil : {name}")));
+        }
     }
     let vendor = e.vendor.unwrap_or_default();
     if let Some(found) = search(VENDORS, vendor, &format!("fabricant : {vendor}")) {
@@ -380,7 +435,7 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
         ));
     }
     if has(8009) && has(8008) {
-        return Some(identity("Appareil Google Cast", Iot, "ports 8008 et 8009"));
+        return Some(identity("Appareil Google Cast", Media, "ports 8008 et 8009"));
     }
     if has(3389) && has(445) {
         return Some(identity("PC Windows", Computer, "ports 445 et 3389"));
@@ -394,7 +449,275 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
         };
         return Some(identity(&model, Printer, "port 9100 (impression)"));
     }
-    None
+    guess(e)
+}
+
+/// Noms que l'équipement se donne, du plus fiable au moins fiable.
+fn names<'a>(e: &'a Evidence<'_>) -> impl Iterator<Item = &'a str> {
+    let labels = e.mdns.services.iter().map(|s| s.label.as_str());
+    e.hostname
+        .into_iter()
+        .chain(e.netbios.as_ref().map(|n| n.name.as_str()))
+        .chain(e.smb.as_ref().map(|s| s.name.as_str()))
+        .chain(e.wsd.as_ref().and_then(|w| w.name.as_deref()))
+        .chain(e.upnp.as_ref().map(|u| u.friendly_name.as_str()))
+        .chain(labels)
+}
+
+/// Services mDNS qui suffisent à qualifier un appareil, du plus précis au plus général.
+#[rustfmt::skip]
+const ANNOUNCED: &[(&str, &str, DeviceKind)] = &[
+    ("_androidtvremote2._tcp", "Android TV", Media),
+    ("_amzn-wplay._tcp", "Amazon Fire TV", Media),
+    ("_sonos._tcp", "Sonos", Media),
+    ("_viziocast._tcp", "Téléviseur Vizio", Media),
+    ("_hue._tcp", "Pont Philips Hue", Iot),
+    ("_shelly._tcp", "Shelly", Iot),
+    ("_wled._tcp", "WLED", Iot),
+    ("_miio._udp", "Objet connecté Xiaomi", Iot),
+    ("_nanoleafapi._tcp", "Nanoleaf", Iot),
+    ("_axis-video._tcp", "Caméra Axis", Iot),
+    ("_octoprint._tcp", "OctoPrint (imprimante 3D)", Printer),
+    ("_apple-mobdev2._tcp", "iPhone ou iPad", Mobile),
+    ("_adb-tls-connect._tcp", "Android (débogage sans fil actif)", Mobile),
+    ("_nearbypresence._tcp", "Android (smartphone ou tablette)", Mobile),
+    ("_dosvc._tcp", "PC Windows", Computer),
+    ("_nvstream._tcp", "PC de jeu (NVIDIA GameStream)", Computer),
+    ("_ipp._tcp", "Imprimante", Printer),
+    ("_ipps._tcp", "Imprimante", Printer),
+    ("_printer._tcp", "Imprimante", Printer),
+    ("_pdl-datastream._tcp", "Imprimante", Printer),
+    ("_matter._tcp", "Objet connecté Matter", Iot),
+    ("_matterc._udp", "Objet connecté Matter", Iot),
+    ("_spotify-connect._tcp", "Enceinte ou lecteur Spotify", Media),
+];
+
+/// Ce que l'appareil dit de lui-même par mDNS.
+fn announced(announce: &Announce) -> Option<Identity> {
+    let of = |kind: &str| {
+        announce
+            .services
+            .iter()
+            .filter(move |s| s.kind == kind)
+            .collect::<Vec<_>>()
+    };
+    let clue = |s: &Service, detail: &str| format!("mDNS {} : « {detail} »", s.kind);
+
+    if let Some((s, model)) = of("_googlecast._tcp").into_iter().find_map(|s| Some((s, s.get("md")?))) {
+        return Some(identity(
+            &model,
+            Media,
+            &clue(s, &s.get("fn").unwrap_or_else(|| s.label.clone())),
+        ));
+    }
+    // Samba se déclare « MacPro » ou « Xserve » pour l'icône du Finder : son `_device-info` ne
+    // compte que si un vrai service Apple l'accompagne.
+    const APPLE: [&str; 5] = [
+        "_companion-link._tcp",
+        "_airplay._tcp",
+        "_raop._tcp",
+        "_remotepairing._tcp",
+        "_apple-mobdev2._tcp",
+    ];
+    let apple = announce.services.iter().any(|s| APPLE.contains(&s.kind.as_str()));
+    let model = |s: &Service| ["model", "rpMd", "am"].iter().find_map(|key| s.get(key));
+    if apple {
+        for s in &announce.services {
+            if let Some(id) = model(s)
+                && let Some((name, kind)) = hints::apple_model(&id)
+            {
+                return Some(identity(&name, kind, &clue(s, &id)));
+            }
+        }
+        for s in announce.services.iter().filter(|s| APPLE.contains(&s.kind.as_str())) {
+            // Enceintes et téléviseurs d'autres marques compatibles AirPlay.
+            if s.kind == "_airplay._tcp"
+                && let Some(model) = s.get("model")
+            {
+                let maker = s.get("manufacturer").unwrap_or_default();
+                return Some(identity(format!("{maker} {model}").trim(), Media, &clue(s, &s.label)));
+            }
+            if let Some((name, kind)) = hints::from_name(&s.label) {
+                return Some(identity(name, kind, &clue(s, &s.label)));
+            }
+        }
+    }
+    for s in &announce.services {
+        let printer = ["_ipp._tcp", "_ipps._tcp", "_printer._tcp", "_pdl-datastream._tcp"].contains(&s.kind.as_str());
+        if printer && let Some(model) = s.get("ty") {
+            return Some(identity(&model, Printer, &clue(s, &s.label)));
+        }
+        match s.kind.as_str() {
+            "_esphomelib._tcp" => {
+                let name = s.get("friendly_name").unwrap_or_else(|| s.label.clone());
+                return Some(identity(
+                    &format!("ESPHome « {name} »"),
+                    Iot,
+                    &clue(s, &s.get("board").unwrap_or_default()),
+                ));
+            }
+            "_hap._tcp" => {
+                let model = s.get("md").unwrap_or_else(|| s.label.clone());
+                let category = homekit(&s.get("ci").unwrap_or_default());
+                return Some(identity(&format!("{model} ({category})"), Iot, &clue(s, &s.label)));
+            }
+            "_fc9f5ed42c8a._tcp" => {
+                if let Some((label, kind)) = s.get("n").and_then(|n| quick_share(&n)) {
+                    return Some(identity(label, kind, "type annoncé par Quick Share"));
+                }
+            }
+            "_fbx-api._tcp" => {
+                let model = s.get("box_model_name").unwrap_or_else(|| "Freebox".into());
+                return Some(identity(
+                    &format!("Box internet ({model})"),
+                    Network,
+                    &clue(s, &s.label),
+                ));
+            }
+            "_device-info._tcp" if s.get("model").as_deref() == Some("fbxwmr") => {
+                return Some(identity("Répéteur Wi-Fi Freebox", Network, &clue(s, &s.label)));
+            }
+            _ => {}
+        }
+    }
+    let service = ANNOUNCED
+        .iter()
+        .find_map(|(kind, model, class)| Some((of(kind).first().copied()?, model, class)));
+    if let Some((s, model, kind)) = service {
+        return Some(identity(model, *kind, &clue(s, &s.label)));
+    }
+    let s = announce.services.iter().find(|s| APPLE.contains(&s.kind.as_str()))?;
+    Some(identity("Appareil Apple", Computer, &clue(s, &s.label)))
+}
+
+/// Catégories d'accessoires HomeKit.
+fn homekit(category: &str) -> &'static str {
+    match category {
+        "2" => "pont HomeKit",
+        "3" => "ventilateur",
+        "5" => "ampoule",
+        "6" => "serrure",
+        "7" => "prise",
+        "8" => "interrupteur",
+        "9" => "thermostat",
+        "10" => "capteur",
+        "11" => "alarme",
+        "14" => "volet",
+        "17" => "caméra",
+        "18" => "sonnette",
+        "19" => "purificateur",
+        "26" => "enceinte",
+        "31" => "téléviseur",
+        _ => "accessoire HomeKit",
+    }
+}
+
+/// Type d'appareil publié par Quick Share : trois bits du premier octet, codé en base64.
+fn quick_share(info: &str) -> Option<(&'static str, DeviceKind)> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let digit = |i: usize| {
+        let c = info.as_bytes().get(i)?;
+        ALPHABET.iter().position(|a| a == c)
+    };
+    let first = digit(0)? << 2 | digit(1)? >> 4;
+    match first >> 1 & 7 {
+        1 => Some(("Smartphone Android", Mobile)),
+        2 => Some(("Tablette Android", Mobile)),
+        3 => Some(("Ordinateur (Quick Share)", Computer)),
+        _ => None,
+    }
+}
+
+fn windows_pc(e: &Evidence<'_>) -> Option<Identity> {
+    // NAS et box imitent les services de Windows pour apparaître dans son explorateur. Samba ne
+    // donne pas d'adresse MAC en NetBIOS, et Linux répond au ping avec un TTL de 64 au plus.
+    let imitation = e.ttl.is_some_and(|ttl| ttl <= 64) || e.netbios.as_ref().is_some_and(|n| n.mac.is_none());
+    if let Some(smb) = e.smb.as_ref().filter(|s| !imitation && s.is_windows()) {
+        let clue = format!("partage de fichiers : {} (build {})", smb.name, smb.build);
+        return Some(identity(
+            &format!("PC {}", windows::edition(smb.build)),
+            Computer,
+            &clue,
+        ));
+    }
+    if let Some(wsd) = &e.wsd {
+        if wsd.computer && !imitation {
+            let name = wsd.name.as_deref().unwrap_or("ordinateur");
+            return Some(identity("PC Windows", Computer, &format!("WS-Discovery : {name}")));
+        }
+        if wsd.camera {
+            return Some(identity("Caméra réseau (ONVIF)", Iot, "WS-Discovery"));
+        }
+        if wsd.printer {
+            return Some(identity("Imprimante", Printer, "WS-Discovery"));
+        }
+    }
+    if let Some(n) = e.netbios.as_ref().filter(|_| !imitation) {
+        return Some(identity("PC Windows", Computer, &format!("NetBIOS : {}", n.name)));
+    }
+    let port = [5357, 7680, 135].into_iter().find(|p| e.ports.contains(p))?;
+    is_windows_ttl(e.ttl).then(|| identity("PC Windows", Computer, &format!("port {port} et réponse au ping")))
+}
+
+/// Windows part de 128 ; chaque routeur traversé retire 1.
+fn is_windows_ttl(ttl: Option<u8>) -> bool {
+    ttl.is_some_and(|ttl| (100..=128).contains(&ttl))
+}
+
+/// Dernier recours, quand l'appareil ne dit rien : fabricant, adresse aléatoire et ping.
+fn guess(e: &Evidence<'_>) -> Option<Identity> {
+    let probable = |model: &str, kind, clue: &str| Some(identity(&format!("{model}{PROBABLE}"), kind, clue));
+    if let Some(vendor) = e.vendor {
+        let clue = format!("fabricant : {vendor}");
+        if let Some((model, kind)) = hints::from_vendor(vendor) {
+            return probable(model, kind, &clue);
+        }
+        let kind = DeviceKind::guess(e.ports, e.vendor);
+        let what = match kind {
+            Network => "Équipement réseau",
+            Computer => "Ordinateur ou serveur",
+            Printer => "Imprimante",
+            Iot => "Objet connecté",
+            _ => "Appareil",
+        };
+        return probable(&format!("{what} {}", clean(vendor)), kind, &clue);
+    }
+    if is_windows_ttl(e.ttl) {
+        return probable("PC Windows", Computer, "réponse au ping propre à Windows");
+    }
+    // Téléphones, tablettes et PC récents cachent leur adresse MAC ; un serveur, lui, offre des
+    // services. 62078 et 7000 sont propres aux appareils Apple.
+    let serves = e.ports.iter().any(|p| ![62078, 7000, 49152].contains(p));
+    if e.mac.is_some_and(Mac::is_local) && !serves {
+        return probable("Smartphone ou tablette", Mobile, "adresse MAC aléatoire, aucun service");
+    }
+    (!e.ports.is_empty()).then(|| {
+        let kind = DeviceKind::guess(e.ports, None);
+        let (what, kind) = match kind {
+            DeviceKind::Unknown | Computer => ("Ordinateur ou serveur", Computer),
+            other => (other.label(), other),
+        };
+        identity(&format!("{what}{PROBABLE}"), kind, "ports ouverts")
+    })
+}
+
+/// API que certains téléviseurs et lecteurs ouvrent à tout le réseau local.
+const MEDIA_APIS: &[(u16, &str, &[&str])] = &[
+    (8008, "setup/eureka_info?params=name,detail", &["detail", "model_name"]),
+    (8001, "api/v2/", &["device", "modelName"]),
+];
+
+pub async fn media_model(ip: Ipv4Addr, ports: &[u16], client: &Client) -> Option<String> {
+    let (port, path, keys) = MEDIA_APIS.iter().find(|(port, ..)| ports.contains(port))?;
+    let response = client.get(format!("http://{ip}:{port}/{path}")).send().await.ok()?;
+    let json: serde_json::Value = serde_json::from_str(&read_limited(response.error_for_status().ok()?).await).ok()?;
+    let model = keys.iter().try_fold(&json, |value, key| value.get(key))?;
+    let model = clean(model.as_str()?);
+    match port {
+        8001 => Some(format!("Téléviseur Samsung {model}")),
+        _ => Some(model),
+    }
+    .filter(|m| !m.is_empty())
 }
 
 /// Texte venu du réseau : une ligne, sans caractère de contrôle, de longueur raisonnable.
@@ -454,7 +777,7 @@ pub fn web_client() -> Result<Client> {
         .build()?)
 }
 
-async fn read_limited(mut response: reqwest::Response) -> String {
+pub(crate) async fn read_limited(mut response: reqwest::Response) -> String {
     let mut bytes = Vec::new();
     while bytes.len() < MAX_PAGE
         && let Ok(Some(chunk)) = response.chunk().await
@@ -579,12 +902,10 @@ pub async fn collect(ip: Ipv4Addr, ports: &[u16], client: &Client, explore: bool
 /// Interroge les équipements UPnP du réseau local (box, téléviseurs, enceintes, NAS…).
 /// Sans effet si le réseau scanné n'est pas directement connecté.
 pub async fn upnp_devices(range: &IpRange) -> HashMap<Ipv4Addr, Upnp> {
-    let local = net::interfaces()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|i| range.overlaps(i.net));
-    let Some(local) = local else { return HashMap::new() };
-    let locations = ssdp_search(local.net.addr()).await.unwrap_or_default();
+    let Some(local) = net::local_address(range) else {
+        return HashMap::new();
+    };
+    let locations = ssdp_search(local).await.unwrap_or_default();
     let Ok(client) = web_client() else {
         return HashMap::new();
     };
@@ -601,7 +922,7 @@ pub async fn upnp_devices(range: &IpRange) -> HashMap<Ipv4Addr, Upnp> {
 async fn ssdp_search(local: Ipv4Addr) -> Result<HashMap<Ipv4Addr, Url>> {
     const QUERY: &str = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n\
                          MX: 1\r\nST: upnp:rootdevice\r\n\r\n";
-    let socket = UdpSocket::bind((local, 0)).await?;
+    let socket = net::udp_socket(Some(local))?;
     // Deux envois : UDP ne garantit pas la livraison.
     for _ in 0..2 {
         socket
@@ -615,7 +936,8 @@ async fn ssdp_search(local: Ipv4Addr) -> Result<HashMap<Ipv4Addr, Url>> {
         let Ok(received) = timeout(left, socket.recv_from(&mut buf)).await else {
             break;
         };
-        let (n, from) = received?;
+        // Sous Windows, une erreur de réception peut venir d'un envoi antérieur refusé.
+        let Ok((n, from)) = received else { continue };
         if let IpAddr::V4(ip) = from.ip()
             && let Some(url) = location(&String::from_utf8_lossy(&buf[..n]), ip)
             && found.len() < 256
@@ -646,6 +968,9 @@ fn parse_description(xml: &str) -> Upnp {
         manufacturer: tag(xml, "manufacturer"),
         model: tag(xml, "modelName"),
         gateway: tag(xml, "deviceType").contains("InternetGatewayDevice"),
+        media: ["MediaRenderer", "ZonePlayer", ":dial:", ":tvdevice:"]
+            .iter()
+            .any(|kind| tag(xml, "deviceType").contains(kind)),
     }
 }
 
@@ -745,14 +1070,143 @@ mod tests {
     }
 
     #[test]
-    fn stays_silent_without_a_clear_clue() {
+    fn marks_weak_clues_as_probable() {
         assert_eq!(identify(&Evidence::default()), None);
         let vague = Evidence {
             ports: &[80, 443, 8006],
             pages: page("Login", "nginx"),
             ..Default::default()
         };
-        assert_eq!(identify(&vague), None);
+        assert_eq!(model(vague).unwrap(), "Ordinateur ou serveur (probable)");
+        let phone = Evidence {
+            mac: Some("da:00:00:00:00:01".parse().unwrap()),
+            ttl: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(model(phone.clone()).unwrap(), "Smartphone ou tablette (probable)");
+        let windows = Evidence {
+            ttl: Some(127),
+            ..phone.clone()
+        };
+        assert_eq!(model(windows).unwrap(), "PC Windows (probable)");
+        // Une carte sans adresse MAC d'usine, mais avec SSH, n'est pas un téléphone.
+        let board = Evidence { ports: &[22], ..phone };
+        assert_eq!(model(board).unwrap(), "Ordinateur ou serveur (probable)");
+        let dell = Evidence {
+            vendor: Some("Dell Inc."),
+            ..Default::default()
+        };
+        assert_eq!(model(dell).unwrap(), "PC Dell (probable)");
+    }
+
+    fn announce(kind: &str, label: &str, txt: &[&str]) -> Evidence<'static> {
+        let service = Service {
+            kind: kind.into(),
+            label: label.into(),
+            txt: txt.iter().map(|t| (*t).to_owned()).collect(),
+        };
+        Evidence {
+            mdns: Announce {
+                hostname: None,
+                services: vec![service],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recognises_phones_and_tablets() {
+        // Mêmes annonces que de vrais appareils Android, avec des identifiants fictifs.
+        let tablet = announce(
+            "_fc9f5ed42c8a._tcp",
+            "IAAAAAAAAAAAAA",
+            &["f=5260", "n=NAAAAAAAAAAAAAAAAAAAAAA"],
+        );
+        assert_eq!(model(tablet).unwrap(), "Tablette Android");
+        let android = announce("_nearbypresence._tcp", "nearby-presence-nsd-x", &[]);
+        assert_eq!(model(android).unwrap(), "Android (smartphone ou tablette)");
+        let named = Evidence {
+            hostname: Some("Android_AB12CD34"),
+            ..Default::default()
+        };
+        assert_eq!(model(named).unwrap(), "Android (smartphone ou tablette)");
+
+        let iphone = announce("_companion-link._tcp", "iPhone de Léa", &["rpMd=iPhone15,2"]);
+        assert_eq!(model(iphone).unwrap(), "iPhone 14 Pro");
+        let ipad = announce("_companion-link._tcp", "iPad du salon", &[]);
+        assert_eq!(model(ipad).unwrap(), "iPad");
+        let unnamed = announce("_companion-link._tcp", "Zoé", &[]);
+        assert_eq!(model(unnamed).unwrap(), "Appareil Apple");
+    }
+
+    #[test]
+    fn recognises_windows_but_not_its_imitators() {
+        let netbios = |mac: Option<&str>| {
+            Some(NetBios {
+                name: "PC-SALON".into(),
+                workgroup: None,
+                mac: mac.map(|m| m.parse().unwrap()),
+            })
+        };
+        let pc = Evidence {
+            netbios: netbios(Some("00:1b:2c:03:04:05")),
+            ..Default::default()
+        };
+        assert_eq!(model(pc).unwrap(), "PC Windows");
+        let smb = Some(Smb {
+            name: "PC-SALON".into(),
+            domain: String::new(),
+            build: 26100,
+        });
+        assert_eq!(
+            model(Evidence {
+                smb,
+                ..Default::default()
+            })
+            .unwrap(),
+            "PC Windows 11"
+        );
+
+        let wsd = Some(Wsd {
+            computer: true,
+            ..Default::default()
+        });
+        let nas = Evidence {
+            wsd: wsd.clone(),
+            netbios: netbios(None),
+            ttl: Some(64),
+            hostname: Some("truenas"),
+            ports: &[80, 5357],
+            ..Default::default()
+        };
+        assert_eq!(model(nas).unwrap(), "TrueNAS");
+        assert_eq!(
+            model(Evidence {
+                wsd,
+                ttl: Some(128),
+                ..Default::default()
+            })
+            .unwrap(),
+            "PC Windows"
+        );
+        // TrueNAS se déclare « MacPro » pour l'icône du Finder.
+        let mac = announce("_device-info._tcp", "nas", &["model=MacPro7,1@ECOLOR=226,226,224"]);
+        assert_eq!(model(mac), None);
+    }
+
+    #[test]
+    fn recognises_other_announced_devices() {
+        let cast = announce("_googlecast._tcp", "x", &["md=Chromecast Audio", "fn=Salon"]);
+        assert_eq!(model(cast).unwrap(), "Chromecast Audio");
+        let tv = announce("_airplay._tcp", "Salon", &["manufacturer=LG", "model=OLED55C1"]);
+        assert_eq!(model(tv).unwrap(), "LG OLED55C1");
+        let plug = announce("_hap._tcp", "Prise", &["md=Eve Energy", "ci=7"]);
+        assert_eq!(model(plug).unwrap(), "Eve Energy (prise)");
+        let this = Evidence {
+            this_machine: true,
+            ..Default::default()
+        };
+        assert!(identify(&this).unwrap().clue.starts_with("cet ordinateur"));
     }
 
     #[test]

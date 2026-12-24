@@ -100,7 +100,6 @@ pub const CATALOG: &[Service] = &[
     s(7912, "Spoolman", Http),
     s(7982, "Recyclarr", Http),
     s(7990, "Heimdall-Dashboard", Http),
-    s(8001, "8mbLocal, Storyteller", Http),
     s(8002, "Tandoor, Valhalla", Http),
     s(8010, "Homer", Http),
     s(8025, "Mailpit", Http),

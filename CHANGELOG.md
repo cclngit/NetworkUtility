@@ -11,9 +11,11 @@ manage the devices on your network.
 ### Features
 
 - **Network scan** of a subnet or an IP range, without administrator rights, using TCP, the ARP
-  table, reverse DNS, mDNS and UPnP.
-- **Device identification**: internet routers, Proxmox, Raspberry Pi, NAS, firewalls, smart home
-  devices and more, with the clue each result is based on.
+  table, ping, reverse DNS, mDNS, NetBIOS, SMB, UPnP and WS-Discovery. Routed subnets and VLANs
+  can be scanned too.
+- **Device identification**: phones, tablets, Windows and Mac computers, TVs, internet routers,
+  Proxmox, Raspberry Pi, NAS, firewalls, smart home devices and more, with the clue each result is
+  based on.
 - **Homelab and AI services**: checks more than 270 common ports and lists every service of a device,
   such as Jellyfin, Home Assistant, Ollama, Open WebUI, Paperclip, OpenClaw and Hermes Agent.
 - **Exact hardware over SSH**: reads the model of boards such as Radxa, Orange Pi or Raspberry Pi.

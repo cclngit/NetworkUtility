@@ -73,6 +73,10 @@ impl From<Mac> for String {
 pub enum DeviceKind {
     Network,
     Computer,
+    /// Téléphone, tablette, montre.
+    Mobile,
+    /// Téléviseur, enceinte, console de jeu.
+    Media,
     Iot,
     Printer,
     #[default]
@@ -84,6 +88,8 @@ impl DeviceKind {
         match self {
             Self::Network => "Réseau",
             Self::Computer => "Ordinateur",
+            Self::Mobile => "Mobile",
+            Self::Media => "Multimédia",
             Self::Iot => "IoT",
             Self::Printer => "Imprimante",
             Self::Unknown => "Inconnu",

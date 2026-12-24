@@ -16,6 +16,7 @@ if-addrs = "0.16.0"
 ipnet = "2.12.3"
 netdev = "0"
 oui-data = "0.2.4"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "rustls"] }
+socket2 = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 snmp2 = { version = "0.5.3", features = ["tokio", "heap_buffers"] }

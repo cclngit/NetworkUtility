@@ -17,14 +17,16 @@ use tokio::{net::TcpStream, sync::mpsc::UnboundedSender, time::timeout};
 use crate::{
     device::{Device, DeviceKind, Endpoint},
     identify::{self, Evidence},
-    mdns,
+    mdns::{self, Announce},
     net::{self, IpRange},
-    services,
+    services, windows,
 };
 
 const DISCOVERY_PORTS: &[u16] = &[22, 80, 443, 445];
 /// macOS limite par défaut un processus à 256 fichiers ouverts, sockets comprises.
 const CONCURRENCY: usize = 128;
+/// Pings simultanés ; chacun est un processus du système.
+const PINGS: usize = 48;
 const MAX_HOSTS: u64 = 4096;
 
 #[derive(Clone, Debug)]
@@ -121,21 +123,27 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
         progress.as_ref(),
     )
     .await;
+    // Le ping réveille les téléphones en veille et trouve, derrière un routeur, les machines qui
+    // filtrent tous leurs ports. Son TTL distingue Windows des autres systèmes.
+    let ttl = ping_all(&hosts, progress.as_ref()).await;
     let arp = net::arp_table().await;
     let mut alive: BTreeMap<Ipv4Addr, Vec<u16>> = found
         .into_iter()
         .filter(|(.., result)| *result != Probe::Silent)
         .map(|(ip, ..)| (ip, Vec::new()))
         .collect();
-    for ip in hosts.iter().filter(|ip| arp.contains_key(ip)) {
+    for ip in hosts.iter().filter(|ip| arp.contains_key(ip) || ttl.contains_key(ip)) {
         alive.entry(*ip).or_default();
     }
 
     let ips: Vec<_> = alive.keys().copied().collect();
-    let (probes, upnp, mdns) = tokio::join!(
+    let web = identify::web_client()?;
+    let (probes, upnp, mdns, netbios, wsd) = tokio::join!(
         probe_all(pairs(&ips, &options.ports), options.timeout, "Ports", progress.as_ref()),
         identify::upnp_devices(&range),
         mdns::lookup(&range, &ips),
+        windows::netbios(&ips),
+        windows::wsd(&range, &web),
     );
     for (ip, port, result) in probes {
         if result == Probe::Open {
@@ -145,19 +153,37 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let gateway = net::default_gateway().await;
-    let web = identify::web_client()?;
+    let own: Vec<Ipv4Addr> = net::interfaces()?.iter().map(|i| i.net.addr()).collect();
     let total = alive.len();
     let mut devices = stream::iter(alive)
         .map(|(ip, mut ports)| {
-            let (mac, upnp, web) = (arp.get(&ip).copied(), upnp.get(&ip).cloned(), &web);
+            let (upnp, netbios, wsd, web) = (upnp.get(&ip), netbios.get(&ip), wsd.get(&ip), &web);
+            // Derrière un routeur, seul NetBIOS donne encore l'adresse MAC.
+            let mac = arp.get(&ip).copied().or(netbios.and_then(|n| n.mac));
+            let (ttl, this_machine) = (ttl.get(&ip).copied(), own.contains(&ip));
             let announce = mdns.get(&ip).cloned().unwrap_or_default();
             async move {
                 ports.sort_unstable();
                 ports.dedup();
                 let vendor = mac.and_then(|m| m.vendor()).map(str::to_owned);
-                let (hostname, (ssh_banner, pages)) =
-                    tokio::join!(reverse_dns(ip), identify::collect(ip, &ports, web, false));
-                let hostname = hostname.or(announce.hostname);
+                let smb = async {
+                    if ports.contains(&445) {
+                        windows::smb(ip).await
+                    } else {
+                        None
+                    }
+                };
+                let (dns, (ssh_banner, pages), smb, media_model) = tokio::join!(
+                    reverse_dns(ip),
+                    identify::collect(ip, &ports, web, false),
+                    smb,
+                    identify::media_model(ip, &ports, web),
+                );
+                let hostname = dns
+                    .or_else(|| hostname(&announce))
+                    .or_else(|| netbios.map(|n| n.name.clone()))
+                    .or_else(|| smb.as_ref().map(|s| s.name.clone()).filter(|n| !n.is_empty()))
+                    .or_else(|| wsd.and_then(|w| w.name.clone()));
                 let evidence = Evidence {
                     gateway: gateway == Some(ip),
                     mac,
@@ -166,8 +192,14 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     ports: &ports,
                     ssh_banner,
                     pages,
-                    upnp,
-                    mdns_model: announce.model,
+                    upnp: upnp.cloned(),
+                    mdns: announce,
+                    netbios: netbios.cloned(),
+                    smb,
+                    wsd: wsd.cloned(),
+                    ttl,
+                    media_model,
+                    this_machine,
                 };
                 let found = identify::identify(&evidence);
                 let endpoints = identify::endpoints(&ports, &evidence.pages);
@@ -205,6 +237,37 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     }
     out.sort_by_key(|d| d.ip);
     Ok(out)
+}
+
+/// Nom d'hôte mDNS ; s'il n'est qu'un identifiant illisible, le nom donné par l'utilisateur.
+fn hostname(announce: &Announce) -> Option<String> {
+    let host = announce.hostname.clone()?;
+    let id = host.chars().filter(|c| c.is_ascii_hexdigit()).count();
+    if id < 32 {
+        return Some(host);
+    }
+    let friendly = announce.services.iter().find_map(|s| s.get("fn"));
+    Some(friendly.unwrap_or(host))
+}
+
+async fn ping_all(hosts: &[Ipv4Addr], progress: Option<&UnboundedSender<Progress>>) -> BTreeMap<Ipv4Addr, u8> {
+    let mut results = stream::iter(hosts.to_vec())
+        .map(|ip| async move { (ip, windows::ping(ip).await) })
+        .buffer_unordered(PINGS);
+    let (mut found, mut done) = (BTreeMap::new(), 0);
+    while let Some((ip, ttl)) = results.next().await {
+        done += 1;
+        found.extend(ttl.map(|ttl| (ip, ttl)));
+        if let Some(tx) = progress {
+            tx.send(Progress {
+                phase: "Ping",
+                done,
+                total: hosts.len(),
+            })
+            .ok();
+        }
+    }
+    found
 }
 
 /// Teste les 65 535 ports TCP d'un équipement. Quelques secondes s'il refuse les connexions,

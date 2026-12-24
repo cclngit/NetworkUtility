@@ -3,6 +3,7 @@
 
 mod catalog;
 pub mod device;
+mod hints;
 pub mod http;
 pub mod identify;
 pub mod inventory;
@@ -14,6 +15,7 @@ pub mod settings;
 pub mod snmp;
 pub mod ssh;
 pub mod update;
+pub mod windows;
 pub mod wol;
 
 pub use device::{Device, DeviceKind, Endpoint, Mac};

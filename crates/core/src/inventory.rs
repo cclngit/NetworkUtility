@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::device::{Device, DeviceKind, Mac};
+use crate::identify::is_probable;
 
 /// Équipements connus, conservés en JSON dans le dossier de données de l'utilisateur
 /// (ou dans `NETUTIL_DATA_DIR`).
@@ -88,7 +89,10 @@ impl Inventory {
                     old.mac = new.mac.or(old.mac);
                     old.hostname = new.hostname.or(old.hostname.take());
                     old.vendor = new.vendor.or(old.vendor.take());
-                    if new.model.is_some() {
+                    // Un téléphone en veille se tait : ne pas remplacer ce qu'il a dit de lui
+                    // auparavant par une supposition.
+                    let sure = |model: &Option<String>| model.as_deref().is_some_and(|m| !is_probable(m));
+                    if new.model.is_some() && (sure(&new.model) || !sure(&old.model)) {
                         (old.model, old.clue, old.kind) = (new.model, new.clue, new.kind);
                     } else if old.model.is_none() && new.kind != DeviceKind::Unknown {
                         old.kind = new.kind;
@@ -183,6 +187,20 @@ mod tests {
         assert_eq!(inv.devices.len(), 2);
         assert!(inv.host("nas").is_err());
         assert_eq!(inv.host("10.0.0.2").unwrap(), "10.0.0.2");
+    }
+
+    #[test]
+    fn a_guess_never_replaces_a_known_model() {
+        let seen = |model: &str| Device {
+            model: Some(model.into()),
+            ..device("10.0.0.2", Some(A))
+        };
+        let mut inv = Inventory::default();
+        inv.merge(vec![seen("Smartphone ou tablette (probable)")], &[]);
+        inv.merge(vec![seen("iPhone 15")], &[]);
+        // L'iPhone dort pendant le scan suivant.
+        inv.merge(vec![seen("Smartphone ou tablette (probable)")], &[]);
+        assert_eq!(inv.devices[0].model.as_deref(), Some("iPhone 15"));
     }
 
     #[test]
