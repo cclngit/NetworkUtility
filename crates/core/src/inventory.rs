@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -7,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::device::{Device, DeviceKind, Mac};
+use crate::device::{Device, DeviceKind, Key, Mac};
 use crate::{hints::is_random_name, identify::precision};
 
 /// Équipements connus, conservés en JSON dans le dossier de données de l'utilisateur
@@ -35,6 +36,36 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     fs::rename(&temp, path).with_context(|| format!("écriture de {}", path.display()))
 }
 
+/// Réserve l'inventaire à ce processus jusqu'à la fermeture du fichier renvoyé. Le verrou est à
+/// part, car l'inventaire lui-même est remplacé à chaque écriture.
+fn lock(path: &Path) -> Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = open_lock(path).with_context(|| format!("création de {}", path.display()))?;
+    match file.lock() {
+        // Certains partages réseau ne connaissent pas les verrous.
+        Err(e) if e.kind() != ErrorKind::Unsupported => {
+            Err(e).with_context(|| format!("verrouillage de {}", path.display()))
+        }
+        _ => Ok(file),
+    }
+}
+
+fn open_lock(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false).open(path)
+}
+
+/// Vrai si deux noms d'hôte connus se contredisent, domaine mis à part.
+fn other_name(old: &Device, new: &Device) -> bool {
+    let short = |device: &Device| {
+        let name = device.hostname.as_deref().filter(|name| !is_random_name(name))?;
+        Some(name.split('.').next().unwrap_or(name).to_lowercase())
+    };
+    short(old).zip(short(new)).is_some_and(|(a, b)| a != b)
+}
+
 impl Inventory {
     pub fn path() -> Result<PathBuf> {
         Ok(data_dir()?.join("inventory.json"))
@@ -56,24 +87,44 @@ impl Inventory {
         write_json(&Self::path()?, self)
     }
 
-    /// Recharge le fichier, applique une modification et l'enregistre.
+    /// Recharge le fichier, applique une modification et l'enregistre. L'interface et la ligne de
+    /// commande peuvent le faire en même temps : chacune attend son tour.
     pub fn edit<T>(change: impl FnOnce(&mut Self) -> Result<T>) -> Result<(Self, T)> {
+        let _lock = lock(&data_dir()?.join("inventory.lock"))?;
         let mut inventory = Self::load()?;
         let value = change(&mut inventory)?;
         inventory.save()?;
         Ok((inventory, value))
     }
 
-    /// Intègre un scan. L'adresse MAC identifie un équipement ; à défaut, son IP.
+    /// Intègre un scan. L'adresse MAC identifie un équipement ; à défaut, son IP. Une MAC vue à
+    /// plusieurs adresses (répéteur Wi-Fi, machine à plusieurs IP) n'identifie rien sans l'IP.
     /// `tested` : ports vérifiés par ce scan. Les autres ports déjà connus sont conservés.
     pub fn merge(&mut self, found: Vec<Device>, tested: &[u16]) {
+        let count = |devices: &[Device]| {
+            let mut counts: HashMap<Mac, usize> = HashMap::new();
+            for mac in devices.iter().filter_map(|d| d.mac) {
+                *counts.entry(mac).or_default() += 1;
+            }
+            counts
+        };
+        let (known, seen) = (count(&self.devices), count(&found));
+        let shared = |mac: Mac| {
+            [&known, &seen]
+                .iter()
+                .any(|counts| counts.get(&mac).is_some_and(|n| *n > 1))
+        };
+
         for new in found {
-            let by_mac = |d: &Device| d.mac.is_some() && d.mac == new.mac;
-            let by_ip = |d: &Device| d.ip == new.ip && (d.mac.is_none() || new.mac.is_none());
+            let by_both = |d: &Device| d.mac.is_some() && d.mac == new.mac && d.ip == new.ip;
+            let by_mac = |d: &Device| d.mac == new.mac && new.mac.is_some_and(|mac| !shared(mac));
+            // Une fiche sans MAC dont le nom diffère est celle de l'ancien titulaire de l'adresse.
+            let by_ip = |d: &Device| d.ip == new.ip && (new.mac.is_none() || (d.mac.is_none() && !other_name(d, &new)));
             let index = self
                 .devices
                 .iter()
-                .position(by_mac)
+                .position(by_both)
+                .or_else(|| self.devices.iter().position(by_mac))
                 .or_else(|| self.devices.iter().position(by_ip));
 
             // Une IP n'appartient qu'à un équipement : l'ancien titulaire la perd.
@@ -114,7 +165,23 @@ impl Inventory {
                 None => self.devices.push(new),
             }
         }
+        // Sans IP ni MAC, un équipement ne peut plus être retrouvé : ne garder que ce que
+        // l'utilisateur a renseigné.
+        self.devices
+            .retain(|d| d.ip.is_some() || d.mac.is_some() || d.name.is_some() || d.hardware.is_some());
         self.devices.sort_by_key(|d| (d.ip.is_none(), d.ip));
+    }
+
+    /// Retrouve une fiche, même si son IP a changé ou si sa MAC a été découverte entre-temps.
+    pub fn position(&self, key: &Key) -> Option<usize> {
+        let exact = self.devices.iter().position(|d| d.key() == *key);
+        exact.or_else(|| match key.mac {
+            Some(_) => {
+                let mut hits = (0..self.devices.len()).filter(|&i| self.devices[i].mac == key.mac);
+                hits.next().filter(|_| hits.next().is_none())
+            }
+            None => self.devices.iter().position(|d| key.ip.is_some() && d.ip == key.ip),
+        })
     }
 
     /// Cherche par nom, nom d'hôte, IP ou MAC. Un nom ambigu est une erreur.
@@ -221,6 +288,83 @@ mod tests {
         let known = &inv.devices[0];
         assert_eq!(known.hostname.as_deref(), Some("galaxy-tab-s7"));
         assert_eq!(known.model.as_deref(), Some("Samsung Galaxy Tab S7"));
+    }
+
+    #[test]
+    fn devices_sharing_a_mac_are_all_kept() {
+        let mut inv = Inventory::default();
+        let scan = || vec![device("10.0.0.2", Some(A)), device("10.0.0.3", Some(A))];
+        inv.merge(vec![device("10.0.0.2", Some(A))], &[]);
+        inv.devices[0].name = Some("nas".into());
+        for _ in 0..2 {
+            inv.merge(scan(), &[]);
+            assert_eq!(inv.devices.len(), 2);
+            assert_eq!(inv.host("nas").unwrap(), "10.0.0.2");
+        }
+        // Un troisième appareil derrière le même répéteur n'hérite d'aucun nom.
+        inv.merge(vec![device("10.0.0.4", Some(A))], &[]);
+        assert_eq!(inv.devices.len(), 3);
+        assert_eq!(inv.host("nas").unwrap(), "10.0.0.2");
+        // Chaque fiche reste désignée sans ambiguïté.
+        for i in 0..3 {
+            assert_eq!(inv.position(&inv.devices[i].key()), Some(i));
+        }
+    }
+
+    #[test]
+    fn a_device_without_any_address_can_be_found_or_goes_away() {
+        for name in [None, Some("nas".to_owned())] {
+            let mut inv = Inventory::default();
+            inv.merge(vec![device("10.0.0.2", Some(A)), device("10.0.0.3", None)], &[]);
+            inv.devices[1].name = name.clone();
+            // Le premier prend l'adresse du second.
+            inv.merge(vec![device("10.0.0.3", Some(A))], &[]);
+            assert_eq!(inv.devices.len(), 1 + usize::from(name.is_some()));
+            for i in 0..inv.devices.len() {
+                assert_eq!(inv.position(&inv.devices[i].key()), Some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_device_does_not_inherit_a_record_without_mac() {
+        let named = |host: &str, mac| Device {
+            hostname: Some(host.into()),
+            ..device("10.0.0.2", mac)
+        };
+        let mut inv = Inventory::default();
+        inv.merge(vec![named("portable", None)], &[]);
+        inv.devices[0].name = Some("mon pc".into());
+        // Même nom : c'est lui, avec sa MAC en plus.
+        let mut same = inv.clone();
+        same.merge(vec![named("Portable", Some(A))], &[]);
+        assert_eq!(same.devices.len(), 1);
+        assert_eq!(same.host("mon pc").unwrap(), "10.0.0.2");
+        inv.merge(vec![named("imprimante", Some(B))], &[]);
+        assert!(inv.host("mon pc").is_err());
+        assert_eq!(inv.devices[0].name, None);
+    }
+
+    #[test]
+    fn follows_a_selected_record() {
+        let mut inv = Inventory::default();
+        inv.merge(vec![device("10.0.0.2", None)], &[]);
+        let before = inv.devices[0].key();
+        inv.merge(vec![device("10.0.0.2", Some(A))], &[]);
+        assert_eq!(inv.position(&before), Some(0));
+        let before = inv.devices[0].key();
+        inv.merge(vec![device("10.0.0.9", Some(A))], &[]);
+        assert_eq!(inv.position(&before), Some(0));
+    }
+
+    #[test]
+    fn only_one_writer_at_a_time() {
+        let path = std::env::temp_dir().join(format!("netutil-test-{}.lock", std::process::id()));
+        let first = lock(&path).unwrap();
+        assert!(open_lock(&path).unwrap().try_lock().is_err());
+        drop(first);
+        drop(lock(&path).unwrap());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

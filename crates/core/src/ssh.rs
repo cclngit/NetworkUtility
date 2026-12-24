@@ -6,6 +6,8 @@ use std::{fmt, process::Stdio, time::Duration};
 use anyhow::{Context, Result, bail};
 use tokio::{process::Command, time::timeout};
 
+use crate::net;
+
 #[derive(Clone, Debug, Default)]
 pub struct SshTarget {
     pub host: String,
@@ -76,13 +78,16 @@ impl std::error::Error for UnknownHost {}
 const ASKPASS: &str = "NETUTIL_ASKPASS";
 const PASSWORD: &str = "NETUTIL_ASKPASS_PASSWORD";
 const FINGERPRINT: &str = "NETUTIL_ASKPASS_FINGERPRINT";
+/// Compte auquel réserver le mot de passe, quand un autre serveur peut aussi en demander un.
+const ACCOUNT: &str = "NETUTIL_ASKPASS_ACCOUNT";
 const UNKNOWN_HOST: &str = "netutil-unknown-host ";
 
 /// Rôle de répondeur `SSH_ASKPASS`. `None` au lancement normal ; sinon, code de sortie à renvoyer.
 pub fn askpass() -> Option<u8> {
     std::env::var_os(ASKPASS)?;
     let prompt = std::env::args().nth(1).unwrap_or_default();
-    match answer(&prompt, std::env::var(PASSWORD).ok(), std::env::var(FINGERPRINT).ok()) {
+    let var = |name| std::env::var(name).ok();
+    match answer(&prompt, var(PASSWORD), var(FINGERPRINT), var(ACCOUNT)) {
         Ok(reply) => {
             println!("{reply}");
             Some(0)
@@ -95,7 +100,12 @@ pub fn askpass() -> Option<u8> {
     }
 }
 
-fn answer(prompt: &str, password: Option<String>, approved: Option<String>) -> Result<String, String> {
+fn answer(
+    prompt: &str,
+    password: Option<String>,
+    approved: Option<String>,
+    account: Option<String>,
+) -> Result<String, String> {
     if let Some(fingerprint) = prompt
         .split_whitespace()
         .find(|w| w.starts_with("SHA256:"))
@@ -103,16 +113,48 @@ fn answer(prompt: &str, password: Option<String>, approved: Option<String>) -> R
         && prompt.contains("continue connecting")
     {
         // `ssh` accepte l'empreinte comme réponse et la compare lui-même à la clé reçue.
+        // Avec un rebond, plusieurs hôtes peuvent être inconnus : chacun doit être approuvé.
         return match approved {
-            Some(approved) => Ok(approved),
-            None => Err(format!("{UNKNOWN_HOST}{fingerprint}")),
+            Some(approved) if approved == fingerprint => Ok(approved),
+            _ => Err(format!("{UNKNOWN_HOST}{fingerprint}")),
         };
     }
     // Ne pas livrer le mot de passe à une autre question (phrase secrète d'une clé, code à usage unique).
+    // Avec un rebond, ne pas le livrer non plus au serveur intermédiaire. OpenSSH écrit
+    // « compte@hôte's password: » ou « (compte@hôte) question du serveur ».
+    let expected = account.is_none_or(|account| {
+        prompt.starts_with(&format!("{account}'s password")) || prompt.starts_with(&format!("({account}) "))
+    });
     match password {
-        Some(password) if prompt.to_lowercase().contains("password") => Ok(password),
+        Some(password) if expected && prompt.to_lowercase().contains("password") => Ok(password),
         _ => Err(String::new()),
     }
+}
+
+/// Compte visé, tel que `ssh` le nomme dans ses questions, si la connexion passe par un autre
+/// serveur. `config` est la configuration affichée par `ssh -G`.
+fn proxied_account(config: &str) -> Option<String> {
+    let value = |key: &str| {
+        let mut lines = config.lines().filter_map(|l| l.trim_end().split_once(' '));
+        lines.find(|(k, v)| *k == key && *v != "none").map(|(_, v)| v)
+    };
+    value("proxyjump").or(value("proxycommand"))?;
+    let host = value("hostkeyalias").or(value("hostname")).unwrap_or_default();
+    Some(format!("{}@{host}", value("user").unwrap_or_default()))
+}
+
+/// Configuration que `ssh` appliquera à cette cible, sans s'y connecter.
+async fn effective_config(target: &SshTarget) -> Result<String> {
+    let mut ssh = net::command("ssh");
+    ssh.arg("-G").args(target.args()?).stdin(Stdio::null());
+    let out = timeout(Duration::from_secs(10), ssh.output())
+        .await
+        .context("lecture de la configuration SSH trop longue")?
+        .context("impossible de lancer le client « ssh » du système")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Exécute une commande et recueille sa sortie.
@@ -128,6 +170,7 @@ pub async fn run(target: &SshTarget, command: &str, auth: &Auth, limit: Duration
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env(ASKPASS, "1")
             .env_remove(PASSWORD)
+            .env_remove(ACCOUNT)
             .env_remove(FINGERPRINT);
         if std::env::var_os("DISPLAY").is_none() {
             ssh.env("DISPLAY", ":0");
@@ -136,6 +179,9 @@ pub async fn run(target: &SshTarget, command: &str, auth: &Auth, limit: Duration
         // à ses arguments.
         if let Some(password) = password {
             ssh.env(PASSWORD, password);
+            if let Some(account) = proxied_account(&effective_config(target).await?) {
+                ssh.env(ACCOUNT, account);
+            }
         }
         if let Some(fingerprint) = fingerprint {
             ssh.env(FINGERPRINT, fingerprint);
@@ -238,20 +284,42 @@ mod tests {
     #[test]
     fn answers_only_the_expected_questions() {
         let pass = || Some("secret".to_owned());
-        assert_eq!(answer("admin@10.0.0.1's password: ", pass(), None).unwrap(), "secret");
-        assert_eq!(answer("(admin@10.0.0.1) Password: ", pass(), None).unwrap(), "secret");
-        assert!(answer("Enter passphrase for key '/k': ", pass(), None).is_err());
-        assert!(answer("Verification code: ", pass(), None).is_err());
-        assert!(answer("password: ", None, None).is_err());
+        for prompt in ["admin@10.0.0.1's password: ", "(admin@10.0.0.1) Password: "] {
+            assert_eq!(answer(prompt, pass(), None, None).unwrap(), "secret");
+        }
+        assert!(answer("Enter passphrase for key '/k': ", pass(), None, None).is_err());
+        assert!(answer("Verification code: ", pass(), None, None).is_err());
+        assert!(answer("password: ", None, None, None).is_err());
 
         let host = "The authenticity of host 'h' can't be established.\n\
                     ED25519 key fingerprint is: SHA256:abc\n\
                     Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
         assert_eq!(
-            answer(host, pass(), None).unwrap_err(),
+            answer(host, pass(), None, None).unwrap_err(),
             "netutil-unknown-host SHA256:abc"
         );
-        assert_eq!(answer(host, pass(), Some("SHA256:abc".into())).unwrap(), "SHA256:abc");
+        let approved = answer(host, pass(), Some("SHA256:abc".into()), None);
+        assert_eq!(approved.unwrap(), "SHA256:abc");
+        // L'empreinte approuvée est celle d'un autre hôte : demander à nouveau.
+        assert!(answer(host, pass(), Some("SHA256:xyz".into()), None).is_err());
+    }
+
+    #[test]
+    fn never_gives_the_password_to_a_jump_host() {
+        let config = "user admin\nhostname 10.0.0.5\nport 22\n";
+        assert_eq!(proxied_account(config), None);
+        assert_eq!(proxied_account(&format!("{config}proxyjump none\n")), None);
+        let account = proxied_account(&format!("{config}proxyjump bob@jump\r\n"));
+        assert_eq!(account.as_deref(), Some("admin@10.0.0.5"));
+        let alias = proxied_account(&format!("{config}proxycommand nc %h %p\nhostkeyalias nas\n"));
+        assert_eq!(alias.as_deref(), Some("admin@nas"));
+
+        let ask = |prompt: &str| answer(prompt, Some("secret".into()), None, account.clone());
+        assert!(ask("admin@10.0.0.5's password: ").is_ok());
+        assert!(ask("(admin@10.0.0.5) Password: ").is_ok());
+        assert!(ask("bob@jump's password: ").is_err());
+        assert!(ask("(bob@jump) admin@10.0.0.5's password: ").is_err());
+        assert!(ask("Password: ").is_err());
     }
 
     #[test]

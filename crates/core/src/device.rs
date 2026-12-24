@@ -190,7 +190,24 @@ pub struct Device {
     pub last_seen: u64,
 }
 
+/// Désigne une fiche de l'inventaire ; voir `Inventory::position`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Key {
+    pub(crate) mac: Option<Mac>,
+    pub(crate) ip: Option<Ipv4Addr>,
+    /// Seulement pour une fiche qui n'a plus d'adresse.
+    label: Option<String>,
+}
+
 impl Device {
+    pub fn key(&self) -> Key {
+        Key {
+            mac: self.mac,
+            ip: self.ip,
+            label: (self.mac.is_none() && self.ip.is_none()).then(|| self.label()),
+        }
+    }
+
     pub fn label(&self) -> String {
         self.name
             .clone()

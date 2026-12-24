@@ -19,7 +19,7 @@ pub mod update;
 pub mod windows;
 pub mod wol;
 
-pub use device::{Device, DeviceKind, Endpoint, Mac};
+pub use device::{Device, DeviceKind, Endpoint, Key, Mac};
 pub use inventory::Inventory;
 pub use net::IpRange;
 pub use settings::Settings;

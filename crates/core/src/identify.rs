@@ -470,11 +470,7 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
     }
     let has = |port: u16| e.ports.contains(&port);
     if has(62078) {
-        return Some(identity(
-            "iPhone ou iPad",
-            Computer,
-            "port 62078 (synchronisation Apple)",
-        ));
+        return Some(identity("iPhone ou iPad", Mobile, "port 62078 (synchronisation Apple)"));
     }
     if has(8009) && has(8008) {
         return Some(identity("Appareil Google Cast", Media, "ports 8008 et 8009"));
@@ -1195,6 +1191,15 @@ mod tests {
         assert_eq!(model(ipad).unwrap(), "iPad");
         let unnamed = announce("_companion-link._tcp", "Zoé", &[]);
         assert_eq!(model(unnamed).unwrap(), "Appareil Apple");
+    }
+
+    #[test]
+    fn an_iphone_known_by_its_port_is_a_mobile() {
+        let phone = Evidence {
+            ports: &[62078],
+            ..Default::default()
+        };
+        assert_eq!(identify(&phone).unwrap().kind, Mobile);
     }
 
     #[test]
