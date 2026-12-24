@@ -1,4 +1,8 @@
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -12,13 +16,27 @@ pub struct Inventory {
     pub devices: Vec<Device>,
 }
 
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("NETUTIL_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let dirs = directories::ProjectDirs::from("", "", "netutil").context("dossier personnel introuvable")?;
+    Ok(dirs.data_dir().to_owned())
+}
+
+/// Écriture puis renommage : une interruption ne laisse pas un fichier tronqué.
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(&temp, path).with_context(|| format!("écriture de {}", path.display()))
+}
+
 impl Inventory {
     pub fn path() -> Result<PathBuf> {
-        if let Some(dir) = std::env::var_os("NETUTIL_DATA_DIR") {
-            return Ok(PathBuf::from(dir).join("inventory.json"));
-        }
-        let dirs = directories::ProjectDirs::from("", "", "netutil").context("dossier personnel introuvable")?;
-        Ok(dirs.data_dir().join("inventory.json"))
+        Ok(data_dir()?.join("inventory.json"))
     }
 
     /// Un fichier illisible est une erreur, pour ne jamais l'écraser par un inventaire vide.
@@ -34,14 +52,7 @@ impl Inventory {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        // Écriture puis renommage : une interruption ne laisse pas un fichier tronqué.
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(&temp, &path).with_context(|| format!("écriture de {}", path.display()))
+        write_json(&Self::path()?, self)
     }
 
     /// Recharge le fichier, applique une modification et l'enregistre.
@@ -86,6 +97,7 @@ impl Inventory {
                     old.ports.extend(new.ports);
                     old.ports.sort_unstable();
                     old.ports.dedup();
+                    old.services = new.services;
                     old.last_seen = new.last_seen;
                 }
                 None => self.devices.push(new),
@@ -141,6 +153,7 @@ mod tests {
             model: None,
             clue: None,
             ports: vec![],
+            services: vec![],
             last_seen: 1,
         }
     }

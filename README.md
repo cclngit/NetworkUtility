@@ -4,7 +4,8 @@ Découvrir, identifier et piloter les équipements d'un réseau : interface grap
 de commande, en Rust, pour macOS, Linux et Windows.
 
 - **Scan** sans droits administrateur : connexions TCP, table ARP, DNS inverse, UPnP.
-- **Identification** : box internet, Proxmox, Raspberry Pi, NAS, pare-feu, objets connectés…
+- **Identification** : box internet, Proxmox, Raspberry Pi, NAS, pare-feu, objets connectés, et
+  services homelab ou IA (Jellyfin, Portainer, Home Assistant, Ollama, Open WebUI, ComfyUI…).
 - **Inventaire** persistant, qui suit un équipement par son adresse MAC quand son IP change.
 - **Scan des ports** d'un équipement (65 535 ports TCP), par un bouton ou une commande.
 - **Actions** : SSH, SNMP v2c, Wake-on-LAN, API HTTP.
@@ -42,6 +43,7 @@ Le numéro augmente seul à partir du dernier tag. Les notes, en anglais, vienne
 ```sh
 netutil scan                                  # réseau local
 netutil scan 192.168.10.0/24 --json
+netutil scan 192.168.1.10-50                  # ou 192.168.1.10-192.168.2.20
 netutil ports 192.168.1.20                    # les 65 535 ports TCP
 netutil list
 netutil rename 192.168.1.20 nas
@@ -51,6 +53,7 @@ netutil backup routeur -u admin --profil mikrotik -o routeur.rsc
 netutil snmp info switch                      # communauté : -c ou NETUTIL_COMMUNITY
 netutil snmp set switch 1.3.6.1.2.1.1.6.0 "s:Baie 2"
 netutil http GET https://192.168.1.30/api -k
+netutil update                                # chercher une nouvelle version
 ```
 
 Les écritures SNMP et HTTP demandent confirmation (`--yes` pour les scripts).
@@ -60,13 +63,21 @@ Les écritures SNMP et HTTP demandent confirmation (`--yes` pour les scripts).
 - L'identification repose sur ce que l'équipement publie sans authentification. Aucun mot de passe
   n'est essayé. Sans indice net, l'équipement garde seulement une grande catégorie.
 - La table ARP garde quelques minutes un équipement éteint : il peut encore apparaître.
-- SSH passe par le client `ssh` du système, avec vos clés et votre `known_hosts`. L'interface
-  graphique ne demande pas de mot de passe : la première connexion se fait dans un terminal.
+- SSH passe par le client `ssh` du système, avec vos clés, votre configuration et votre
+  `known_hosts`. À la première connexion, l'interface affiche l'empreinte de l'hôte à approuver.
+- Un mot de passe SSH saisi dans l'interface n'est jamais enregistré. Il est transmis à `ssh` par
+  son environnement, lisible seulement par votre compte.
+- La recherche de mises à jour interroge GitHub, sur demande ou au démarrage si vous l'activez.
+  Rien n'est téléchargé ni installé automatiquement.
 - SNMP v2c n'est pas chiffré ; SNMP v3 n'est pas pris en charge.
-- Un scan est limité à un /20, et aux adresses privées sauf `--allow-public` (CLI).
+- Un scan est limité à 4096 adresses, et aux adresses privées sauf `--allow-public` (CLI).
 
 ## Organisation
 
 - `crates/core` : scan, identification, inventaire, protocoles.
 - `crates/cli` : commande `netutil`.
 - `crates/gui` : application GPUI.
+
+## Licence
+
+[MIT](LICENSE)

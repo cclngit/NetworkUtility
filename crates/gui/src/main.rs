@@ -6,6 +6,10 @@ mod table;
 use gpui_kit::*;
 
 fn main() {
+    // `ssh` rappelle ce programme pour obtenir le mot de passe : répondre sans ouvrir de fenêtre.
+    if let Some(code) = netutil_core::ssh::askpass() {
+        std::process::exit(code.into());
+    }
     let runtime = tokio::runtime::Runtime::new().expect("démarrage de Tokio");
     let handle = runtime.handle().clone();
     gpui_kit::application()

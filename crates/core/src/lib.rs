@@ -7,9 +7,14 @@ pub mod identify;
 pub mod inventory;
 pub mod net;
 pub mod scan;
+pub mod services;
+pub mod settings;
 pub mod snmp;
 pub mod ssh;
+pub mod update;
 pub mod wol;
 
 pub use device::{Device, DeviceKind, Mac};
 pub use inventory::Inventory;
+pub use net::IpRange;
+pub use settings::Settings;

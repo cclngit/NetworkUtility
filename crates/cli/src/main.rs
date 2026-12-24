@@ -10,12 +10,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use netutil_core::{
-    Inventory,
+    Inventory, IpRange,
     http::{self, HttpRequest},
     net,
     scan::{self, ScanOptions},
+    services,
     snmp::{self, Row, SetValue, SnmpTarget},
     ssh::{self, SshTarget},
+    update::{self, Update},
     wol,
 };
 use tokio::sync::mpsc;
@@ -36,8 +38,8 @@ enum Cmd {
     Interfaces,
     /// Scanner un réseau et mettre à jour l'inventaire
     Scan {
-        /// Réseau, par exemple 192.168.1.0/24 (par défaut : le réseau local)
-        network: Option<String>,
+        /// Réseau ou plage : 192.168.1.0/24, 192.168.1.10-50 (par défaut : le réseau local)
+        network: Option<IpRange>,
         /// Ports TCP à tester, séparés par des virgules
         #[arg(short, long, value_delimiter = ',')]
         ports: Vec<u16>,
@@ -87,6 +89,8 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Chercher une nouvelle version sur GitHub
+    Update,
     /// Lire ou modifier un équipement par SNMP v2c
     Snmp {
         #[command(subcommand)]
@@ -197,16 +201,18 @@ async fn run(command: Cmd) -> Result<ExitCode> {
             allow_public,
         } => {
             let network = match network {
-                Some(text) => net::parse_network(&text)?,
-                None => net::default_network().context("aucun réseau local trouvé ; précisez-le en argument")?,
+                Some(range) => range,
+                None => net::default_network()
+                    .context("aucun réseau local trouvé ; précisez-le en argument")?
+                    .into(),
             };
+            eprintln!("Scan de {network}…");
             let mut options = ScanOptions::new(network);
             options.timeout = Duration::from_millis(timeout.max(1));
             options.allow_public = allow_public;
             if !ports.is_empty() {
                 options.ports = ports;
             }
-            eprintln!("Scan de {network}…");
             let (tx, printer) = progress_line();
             let tested = options.ports.clone();
             let result = scan::scan(options, Some(tx)).await;
@@ -243,7 +249,7 @@ async fn run(command: Cmd) -> Result<ExitCode> {
             printer.await.ok();
             let ports = result?;
             for port in &ports {
-                println!("{port:<6} {}", scan::service_name(*port));
+                println!("{port:<6} {}", services::name(*port));
             }
             eprintln!("{} port(s) ouvert(s)", ports.len());
             if inventory.find(&cible)?.is_some() {
@@ -299,7 +305,7 @@ async fn run(command: Cmd) -> Result<ExitCode> {
                     let names: Vec<_> = ssh::BACKUP_COMMANDS.iter().map(|(name, _)| *name).collect();
                     format!("profil inconnu : {profil} (disponibles : {})", names.join(", "))
                 })?;
-            let out = ssh::run(&args.target()?, command, Duration::from_secs(120)).await?;
+            let out = ssh::run(&args.target()?, command, &ssh::Auth::Terminal, Duration::from_secs(120)).await?;
             if out.code != Some(0) || out.stdout.trim().is_empty() {
                 bail!(
                     "sauvegarde refusée ou vide : {}{}",
@@ -318,6 +324,11 @@ async fn run(command: Cmd) -> Result<ExitCode> {
             file.write_all(out.stdout.as_bytes())?;
             println!("Configuration enregistrée dans {}", output.display());
         }
+        Cmd::Update => match update::check().await? {
+            Update::Available { version, url } => println!("Version {version} disponible : {url}"),
+            Update::UpToDate => println!("À jour (version {}).", update::CURRENT),
+            Update::NoRelease => println!("Aucune version publiée pour l'instant."),
+        },
         Cmd::Snmp { action } => match action {
             SnmpCmd::Info { snmp } => print_rows(snmp::system_info(&snmp.target()?).await?),
             SnmpCmd::Get { snmp, oids } => {

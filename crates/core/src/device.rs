@@ -94,7 +94,10 @@ impl DeviceKind {
         let vendor = vendor.unwrap_or_default().to_lowercase();
         let made_by = |list: &[&str]| list.iter().any(|v| vendor.contains(v));
 
-        if has(&[515, 9100]) || made_by(&["brother", "epson", "canon", "lexmark", "kyocera", "xerox"]) {
+        if has(&[515])
+            || (has(&[9100]) && !has(&[22]))
+            || made_by(&["brother", "epson", "canon", "lexmark", "kyocera", "xerox"])
+        {
             Self::Printer
         } else if has(&[8291, 8728])
             || made_by(&[
@@ -159,6 +162,9 @@ pub struct Device {
     #[serde(default)]
     pub clue: Option<String>,
     pub ports: Vec<u16>,
+    /// Logiciels reconnus (« Ollama », « Jellyfin »…).
+    #[serde(default)]
+    pub services: Vec<String>,
     /// Secondes Unix.
     pub last_seen: u64,
 }

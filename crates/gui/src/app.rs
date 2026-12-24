@@ -2,7 +2,7 @@ use std::{future::Future, time::Duration};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -16,12 +16,15 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use netutil_core::{
-    Device, Inventory,
+    Device, Inventory, IpRange, Settings,
     http::{self, HttpRequest},
     identify, net,
     scan::{self, Progress, ScanOptions},
+    services,
+    settings::Appearance,
     snmp::{self, Row, SetValue, SnmpTarget},
-    ssh::{self, SshTarget},
+    ssh::{self, Auth, SshTarget, UnknownHost},
+    update::{self, Update},
     wol,
 };
 use tokio::{runtime::Handle, sync::mpsc, task::AbortHandle};
@@ -43,6 +46,18 @@ struct PortScan {
     abort: AbortHandle,
 }
 
+/// Titre des confirmations avant une action qui modifie l'équipement.
+const MODIFY: &str = "Modifier l'équipement ?";
+
+/// Commande SSH prête à partir, conservée pour être relancée après approbation de l'hôte.
+#[derive(Clone)]
+struct SshJob {
+    label: String,
+    target: SshTarget,
+    command: String,
+    password: Option<String>,
+}
+
 pub struct NetApp {
     runtime: Handle,
     table: Entity<TableState<DeviceTable>>,
@@ -52,6 +67,7 @@ pub struct NetApp {
     filter: Entity<InputState>,
     name: Entity<InputState>,
     ssh_user: Entity<InputState>,
+    ssh_password: Entity<InputState>,
     ssh_command: Entity<InputState>,
     community: Entity<InputState>,
     oid: Entity<InputState>,
@@ -61,6 +77,13 @@ pub struct NetApp {
     header: Entity<InputState>,
     body: Entity<InputState>,
     insecure: bool,
+    settings: Settings,
+    settings_open: bool,
+    /// Champs de la page Paramètres, appliqués à l'enregistrement.
+    timeout: Entity<InputState>,
+    extra_ports: Entity<InputState>,
+    default_user: Entity<InputState>,
+    checking_update: bool,
     output: Entity<TextareaState>,
     output_title: SharedString,
     scanning: Option<Progress>,
@@ -72,6 +95,11 @@ pub struct NetApp {
 
 impl NetApp {
     pub fn new(runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (settings, settings_error) = match Settings::load() {
+            Ok(settings) => (settings, None),
+            Err(e) => (Settings::default(), Some(e)),
+        };
+        apply_appearance(settings.appearance, window, cx);
         let mut input = |placeholder: &'static str, value: String| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -80,19 +108,32 @@ impl NetApp {
             })
         };
         let network = input(
-            "192.168.1.0/24",
+            "192.168.1.0/24 ou 192.168.1.10-50",
             net::default_network().map(|n| n.to_string()).unwrap_or_default(),
         );
         let filter = input("Filtrer…", String::new());
         let name = input("Nom de l'équipement", String::new());
-        let ssh_user = input("Utilisateur", String::new());
+        let ssh_user = input("Utilisateur", settings.ssh_user.clone());
+        let ssh_password = input("Mot de passe (facultatif)", String::new());
         let ssh_command = input("Commande", String::new());
+        let timeout = input("500", settings.timeout_ms.to_string());
+        let extra_ports = input(
+            "8081, 9000-9010",
+            settings
+                .extra_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let default_user = input("admin", settings.ssh_user.clone());
         let community = input("Communauté", "public".into());
         let oid = input("OID", "1.3.6.1.2.1.1".into());
         let set_value = input("s:texte, i:1, u:1 ou a:10.0.0.1", String::new());
         let url = input("http://…", String::new());
         let header = input("Authorization: Bearer …", String::new());
         let body = input("Corps de la requête", String::new());
+        ssh_password.update(cx, |state, cx| state.set_masked(true, window, cx));
         community.update(cx, |state, cx| state.set_masked(true, window, cx));
         header.update(cx, |state, cx| state.set_masked(true, window, cx));
 
@@ -101,6 +142,14 @@ impl NetApp {
         let table = cx.new(|cx| TableState::new(DeviceTable::default(), window, cx).col_movable(false));
 
         let subscriptions = vec![
+            cx.observe_window_appearance(window, |this, window, cx| {
+                apply_appearance(this.settings.appearance, window, cx);
+            }),
+            cx.subscribe_in(&ssh_password, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_ssh(window, cx);
+                }
+            }),
             cx.subscribe(&filter, |this, input, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     let text = input.read(cx).value();
@@ -140,6 +189,7 @@ impl NetApp {
             filter,
             name,
             ssh_user,
+            ssh_password,
             ssh_command,
             community,
             oid,
@@ -149,6 +199,12 @@ impl NetApp {
             header,
             body,
             insecure: false,
+            settings,
+            settings_open: false,
+            timeout,
+            extra_ports,
+            default_user,
+            checking_update: false,
             output,
             output_title: "Résultat".into(),
             scanning: None,
@@ -156,6 +212,12 @@ impl NetApp {
             busy: false,
             _subscriptions: subscriptions,
         };
+        if let Some(e) = settings_error {
+            window.push_notification(Notification::error(format!("{e:#}")), cx);
+        }
+        if app.settings.check_updates {
+            app.check_updates(true, window, cx);
+        }
         match Inventory::load() {
             Ok(inventory) => app.show_inventory(inventory, cx),
             Err(e) => app.show_output("Inventaire".into(), format!("Erreur : {e:#}"), window, cx),
@@ -210,7 +272,8 @@ impl NetApp {
         self.name.update(cx, |s, cx| s.set_value(name, window, cx));
         self.url
             .update(cx, |s, cx| s.set_value(url.unwrap_or_default(), window, cx));
-        // Un jeton saisi pour un équipement ne doit pas partir vers le suivant.
+        // Un secret saisi pour un équipement ne doit pas partir vers le suivant.
+        self.ssh_password.update(cx, |s, cx| s.set_value("", window, cx));
         self.header.update(cx, |s, cx| s.set_value("", window, cx));
         self.selected = device;
         cx.notify();
@@ -248,8 +311,8 @@ impl NetApp {
         if self.scanning.is_some() {
             return;
         }
-        let network = match net::parse_network(&self.network.read(cx).value()) {
-            Ok(network) => network,
+        let network = match self.network.read(cx).value().parse::<IpRange>() {
+            Ok(range) => range,
             Err(e) => return window.push_notification(Notification::error(e.to_string()), cx),
         };
         self.scanning = Some(Progress {
@@ -258,8 +321,14 @@ impl NetApp {
             total: 0,
         });
         cx.notify();
+        let mut options = ScanOptions::new(network.clone());
+        options.timeout = Duration::from_millis(self.settings.timeout_ms);
+        options.ports.extend(&self.settings.extra_ports);
+        options.ports.sort_unstable();
+        options.ports.dedup();
+        let tested = options.ports.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let task = self.runtime.spawn(scan::scan(ScanOptions::new(network), Some(tx)));
+        let task = self.runtime.spawn(scan::scan(options, Some(tx)));
         cx.spawn_in(window, async move |this, cx| {
             while let Some(progress) = rx.recv().await {
                 this.update(cx, |this, cx| {
@@ -273,7 +342,7 @@ impl NetApp {
                 let count = result.as_ref().map_or(0, Vec::len);
                 let merged = result.and_then(|devices| {
                     Inventory::edit(|inventory| {
-                        inventory.merge(devices, scan::DEFAULT_PORTS);
+                        inventory.merge(devices, &tested);
                         Ok(())
                     })
                 });
@@ -358,6 +427,18 @@ impl NetApp {
         cx: &mut Context<Self>,
         action: impl Future<Output = Result<String>> + Send + 'static,
     ) {
+        self.run_action_or(title, window, cx, action, |_, _, _, _| {});
+    }
+
+    /// Comme [`Self::run_action`], avec un traitement propre en cas d'erreur.
+    fn run_action_or(
+        &mut self,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl Future<Output = Result<String>> + Send + 'static,
+        on_error: impl FnOnce(&mut Self, &anyhow::Error, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if self.busy {
             return;
         }
@@ -368,8 +449,13 @@ impl NetApp {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                let text = result.unwrap_or_else(|e| format!("Erreur : {e:#}"));
-                this.show_output(title, text, window, cx);
+                match result {
+                    Ok(text) => this.show_output(title, text, window, cx),
+                    Err(e) => {
+                        this.show_output(title, format!("Erreur : {e:#}"), window, cx);
+                        on_error(this, &e, window, cx);
+                    }
+                }
             })
         })
         .detach_and_log_err(cx);
@@ -381,10 +467,12 @@ impl NetApp {
         cx.notify();
     }
 
-    /// Demande confirmation avant une action qui modifie l'équipement.
+    /// Demande confirmation avant d'agir.
     fn confirm(
         &self,
+        title: &'static str,
         question: String,
+        ok: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
@@ -393,10 +481,10 @@ impl NetApp {
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let (this, action) = (this.clone(), action.clone());
             dialog
-                .title("Modifier l'équipement ?")
+                .title(title)
                 .description(question.clone())
                 .confirm()
-                .ok_text("Confirmer")
+                .ok_text(ok)
                 .cancel_text("Annuler")
                 .on_ok(move |_, window, cx| {
                     this.update(cx, |this, cx| action(this, window, cx));
@@ -430,40 +518,71 @@ impl NetApp {
             return;
         }
         let user = self.ssh_user.read(cx).value().trim().to_owned();
-        let target = SshTarget {
-            host,
-            user: Some(user),
-            port: None,
+        let password = self.ssh_password.read(cx).value().to_string();
+        let job = SshJob {
+            label,
+            target: SshTarget {
+                host,
+                user: Some(user),
+                port: None,
+            },
+            command,
+            password: (!password.is_empty()).then_some(password),
         };
-        let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            let (target, command) = (target.clone(), command.clone());
-            this.run_action(format!("{label} · {command}"), window, cx, async move {
-                let out = ssh::run(&target, &command, Duration::from_secs(60)).await?;
-                let mut text = out.stdout;
-                if !out.stderr.trim().is_empty() {
-                    text = format!("{text}\n[stderr]\n{}", out.stderr);
-                }
-                if out.code != Some(0) {
-                    text = format!(
-                        "{text}\n[code de sortie : {}]",
-                        out.code.map_or("signal".into(), |c| c.to_string())
-                    );
-                }
-                Ok(if text.trim().is_empty() {
-                    "(aucune sortie)".into()
-                } else {
-                    text
-                })
-            });
-        };
-        let command = self.ssh_command.read(cx).value().to_lowercase();
         let risky = ["reboot", "reload", "shutdown", "poweroff", "halt", "reset", "erase"];
-        if risky.iter().any(|word| command.contains(word)) {
-            let label = self.selected.as_ref().map(Device::label).unwrap_or_default();
-            self.confirm(format!("Exécuter « {command} » sur {label} ?"), window, cx, start);
+        let lower = job.command.to_lowercase();
+        if risky.iter().any(|word| lower.contains(word)) {
+            let question = format!("Exécuter « {} » sur {} ?", job.command, job.label);
+            self.confirm(MODIFY, question, "Confirmer", window, cx, move |this, window, cx| {
+                this.start_ssh(job.clone(), None, window, cx)
+            });
         } else {
-            start(self, window, cx);
+            self.start_ssh(job, None, window, cx);
         }
+    }
+
+    fn start_ssh(&mut self, job: SshJob, fingerprint: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let title = format!("{} · {}", job.label, job.command);
+        let auth = Auth::Askpass {
+            password: job.password.clone(),
+            fingerprint,
+        };
+        let (target, command) = (job.target.clone(), job.command.clone());
+        let action = async move {
+            let out = ssh::run(&target, &command, &auth, Duration::from_secs(60)).await?;
+            let mut text = out.stdout;
+            if !out.stderr.trim().is_empty() {
+                text = format!("{text}\n[stderr]\n{}", out.stderr);
+            }
+            if out.code != Some(0) {
+                let code = out.code.map_or("signal".into(), |c| c.to_string());
+                text = format!("{text}\n[code de sortie : {code}]");
+            }
+            Ok(if text.trim().is_empty() {
+                "(aucune sortie)".into()
+            } else {
+                text
+            })
+        };
+        self.run_action_or(title, window, cx, action, move |this, error, window, cx| {
+            // Première connexion : l'utilisateur compare l'empreinte, puis la commande repart.
+            if let Some(UnknownHost { fingerprint }) = error.downcast_ref() {
+                let fingerprint = fingerprint.clone();
+                let question = format!(
+                    "Première connexion à {} ({}). Empreinte de sa clé : {fingerprint}. \
+                     Continuez seulement si elle correspond à celle de l'équipement.",
+                    job.label, job.target.host
+                );
+                this.confirm(
+                    "Faire confiance à cet hôte ?",
+                    question,
+                    "Faire confiance",
+                    window,
+                    cx,
+                    move |this, window, cx| this.start_ssh(job.clone(), Some(fingerprint.clone()), window, cx),
+                );
+            }
+        });
     }
 
     fn snmp_target(&self, cx: &App) -> Option<(String, SnmpTarget)> {
@@ -513,7 +632,9 @@ impl NetApp {
             Err(e) => return window.push_notification(Notification::error(format!("{e:#}")), cx),
         };
         self.confirm(
+            MODIFY,
             format!("Écrire « {text} » dans {oid} sur {label} ?"),
+            "Confirmer",
             window,
             cx,
             move |this, window, cx| {
@@ -551,13 +672,154 @@ impl NetApp {
             });
         };
         if write {
-            self.confirm(question, window, cx, start);
+            self.confirm(MODIFY, question, "Confirmer", window, cx, start);
         } else {
             start(self, window, cx);
         }
     }
 
+    // --- Paramètres et mises à jour ---
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let timeout = self.timeout.read(cx).value();
+        let result = (|| {
+            let timeout_ms = timeout.trim().parse().ok().filter(|ms| (50..=10_000).contains(ms));
+            self.settings.timeout_ms = timeout_ms.context("le délai doit être compris entre 50 et 10000 ms")?;
+            self.settings.extra_ports = services::parse_ports(&self.extra_ports.read(cx).value())?;
+            self.settings.ssh_user = self.default_user.read(cx).value().trim().to_owned();
+            self.settings.save()
+        })();
+        match result {
+            Ok(()) => {
+                let user = self.settings.ssh_user.clone();
+                if !user.is_empty() {
+                    self.ssh_user.update(cx, |s, cx| s.set_value(user, window, cx));
+                }
+                self.settings_open = false;
+                window.push_notification(Notification::success("Paramètres enregistrés"), cx);
+            }
+            Err(e) => window.push_notification(Notification::error(format!("{e:#}")), cx),
+        }
+        cx.notify();
+    }
+
+    /// `quiet` : au démarrage, ne signale que l'existence d'une nouvelle version.
+    fn check_updates(&mut self, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        cx.notify();
+        let task = self.runtime.spawn(update::check());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            this.update_in(cx, |this, window, cx| {
+                this.checking_update = false;
+                cx.notify();
+                let note = match result {
+                    Ok(Update::Available { version, url }) => {
+                        let question = format!("Version {version} disponible, vous utilisez la {}.", update::CURRENT);
+                        this.confirm("Mise à jour disponible", question, "Ouvrir la page", window, cx, {
+                            move |_, _, cx| cx.open_url(&url)
+                        });
+                        return;
+                    }
+                    _ if quiet => return,
+                    Ok(Update::UpToDate) => Notification::success(format!("À jour (version {})", update::CURRENT)),
+                    Ok(Update::NoRelease) => Notification::info("Aucune version publiée pour l'instant"),
+                    Err(e) => Notification::error(format!("{e:#}")),
+                };
+                window.push_notification(note, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     // --- Rendu ---
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let field = |label: &'static str, help: &'static str, control: AnyElement| {
+            v_flex()
+                .gap_1()
+                .child(div().font_semibold().child(label))
+                .child(control)
+                .child(div().text_sm().text_color(muted).child(help))
+        };
+        const APPEARANCES: [(Appearance, &str); 3] = [
+            (Appearance::System, "Système"),
+            (Appearance::Light, "Clair"),
+            (Appearance::Dark, "Sombre"),
+        ];
+        let appearance = TabBar::new("appearance")
+            .segmented()
+            .selected_index(
+                APPEARANCES
+                    .iter()
+                    .position(|a| a.0 == self.settings.appearance)
+                    .unwrap_or(0),
+            )
+            .children(APPEARANCES.map(|(_, label)| Tab::new().label(label)))
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                this.settings.appearance = APPEARANCES[*index].0;
+                apply_appearance(this.settings.appearance, window, cx);
+                cx.notify();
+            }));
+        v_flex()
+            .p_6()
+            .gap_5()
+            .w(px(560.))
+            .child(div().text_xl().font_semibold().child("Paramètres"))
+            .child(field(
+                "Apparence",
+                "Clair ou sombre, ou comme le système.",
+                h_flex().child(appearance).into_any_element(),
+            ))
+            .child(field(
+                "Délai de scan (ms)",
+                "Attente par connexion. Augmentez-le si des équipements lents manquent.",
+                Input::new(&self.timeout).aria_label("Délai de scan").into_any_element(),
+            ))
+            .child(field(
+                "Ports supplémentaires",
+                "Ajoutés aux services courants, homelab et IA testés par le scan réseau.",
+                Input::new(&self.extra_ports)
+                    .aria_label("Ports supplémentaires")
+                    .into_any_element(),
+            ))
+            .child(field(
+                "Utilisateur SSH par défaut",
+                "Les mots de passe ne sont jamais enregistrés.",
+                Input::new(&self.default_user)
+                    .aria_label("Utilisateur SSH par défaut")
+                    .into_any_element(),
+            ))
+            .child(
+                Checkbox::new("check-updates")
+                    .label("Vérifier les mises à jour au démarrage (contacte GitHub)")
+                    .checked(self.settings.check_updates)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.check_updates = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("save-settings")
+                            .primary()
+                            .label("Enregistrer")
+                            .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("Version {}", update::CURRENT)),
+                    ),
+            )
+    }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let table = self.table.read(cx).delegate();
@@ -573,7 +835,7 @@ impl NetApp {
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .w(px(190.))
+                    .w(px(270.))
                     .child(Input::new(&self.network).aria_label("Réseau à scanner")),
             )
             .child(
@@ -594,6 +856,22 @@ impl NetApp {
                 div()
                     .w(px(240.))
                     .child(Input::new(&self.filter).cleanable(true).aria_label("Filtre")),
+            )
+            .child(
+                Button::new("updates")
+                    .label("Mises à jour")
+                    .tooltip("Vérifier si une nouvelle version existe")
+                    .loading(self.checking_update)
+                    .on_click(cx.listener(|this, _, window, cx| this.check_updates(false, window, cx))),
+            )
+            .child(
+                Button::new("settings")
+                    .label("Paramètres")
+                    .toggled(self.settings_open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        cx.notify();
+                    })),
             )
     }
 
@@ -628,6 +906,10 @@ impl NetApp {
                     .child(line("Indice", or_dash(device.clue.clone())))
                     .child(line("IP", or_dash(device.ip.map(|ip| ip.to_string()))))
                     .child(line("MAC", or_dash(device.mac.map(|mac| mac.to_string()))))
+                    .child(line(
+                        "Services",
+                        or_dash((!device.services.is_empty()).then(|| device.services.join(", "))),
+                    ))
                     .child(line("Hôte", or_dash(device.hostname.clone())))
                     .child(line("Fabricant", or_dash(device.vendor.clone())))
                     .child(line("Ports", device.ports_text())),
@@ -703,16 +985,22 @@ impl NetApp {
     }
 
     fn render_ssh(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let user = Input::new(&self.ssh_user).small().aria_label("Utilisateur SSH");
+        let password = Input::new(&self.ssh_password)
+            .small()
+            .mask_toggle()
+            .aria_label("Mot de passe SSH");
         v_flex()
             .gap_2()
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .child(Input::new(&self.ssh_user).small().aria_label("Utilisateur SSH")),
-                    )
+                    .child(div().w(px(150.)).child(user))
+                    .child(div().flex_1().child(password)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
@@ -831,36 +1119,47 @@ impl Render for NetApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(DataTable::new(&self.table).bordered(false)),
-                    )
-                    .child(
-                        div()
-                            .w(px(460.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .child(match &selected {
-                                Some(device) => self.render_details(device, cx).into_any_element(),
-                                None => h_flex()
-                                    .size_full()
-                                    .justify_center()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Sélectionnez un équipement")
-                                    .into_any_element(),
-                            }),
-                    ),
-            )
+            .when(self.settings_open, |this| this.child(self.render_settings(cx)))
+            .when(!self.settings_open, |this| {
+                this.child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(DataTable::new(&self.table).bordered(false)),
+                        )
+                        .child(
+                            div()
+                                .w(px(460.))
+                                .flex_shrink_0()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .child(match &selected {
+                                    Some(device) => self.render_details(device, cx).into_any_element(),
+                                    None => h_flex()
+                                        .size_full()
+                                        .justify_center()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Sélectionnez un équipement")
+                                        .into_any_element(),
+                                }),
+                        ),
+                )
+            })
+    }
+}
+
+fn apply_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
+    match appearance {
+        Appearance::System => Theme::sync_system_appearance(Some(window), cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
 }
 
@@ -868,10 +1167,7 @@ fn ports_text(ports: &[u16]) -> String {
     if ports.is_empty() {
         return "Aucun port TCP ouvert.".into();
     }
-    let lines: Vec<_> = ports
-        .iter()
-        .map(|p| format!("{p:<6} {}", scan::service_name(*p)))
-        .collect();
+    let lines: Vec<_> = ports.iter().map(|p| format!("{p:<6} {}", services::name(*p))).collect();
     lines.join("\n")
 }
 

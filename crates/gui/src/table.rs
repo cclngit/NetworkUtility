@@ -12,7 +12,7 @@ const COLUMNS: [(&str, &str, f32); 6] = [
     ("kind", "Équipement", 210.),
     ("vendor", "Fabricant", 180.),
     ("mac", "MAC", 150.),
-    ("ports", "Ports ouverts", 220.),
+    ("ports", "Services et ports", 300.),
 ];
 
 /// Identité stable d'un équipement, utilisable avec `Inventory::find`.
@@ -75,7 +75,8 @@ fn text(device: &Device, col: usize) -> String {
         2 => device.type_label().into(),
         3 => device.vendor.clone().unwrap_or_else(|| "—".into()),
         4 => device.mac.map(|mac| mac.to_string()).unwrap_or_else(|| "—".into()),
-        _ => device.ports_text(),
+        5 if device.services.is_empty() => device.ports_text(),
+        _ => format!("{} · {}", device.services.join(", "), device.ports_text()),
     }
 }
 
@@ -147,6 +148,7 @@ mod tests {
             model: None,
             clue: None,
             ports: vec![],
+            services: vec![],
             last_seen: 0,
         };
         let mut table = DeviceTable {

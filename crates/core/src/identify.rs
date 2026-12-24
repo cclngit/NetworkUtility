@@ -11,8 +11,7 @@ use std::{
 };
 
 use anyhow::Result;
-use futures::future::join_all;
-use ipnet::Ipv4Net;
+use futures::{StreamExt, future::join_all, stream};
 use reqwest::{Client, Url, redirect::Policy};
 use tokio::{
     io::AsyncReadExt,
@@ -22,29 +21,28 @@ use tokio::{
 
 use crate::{
     device::{DeviceKind, Mac},
-    net,
+    net::{self, IpRange},
+    services::{self, SERVICES, SOFTWARE, Web},
 };
 
 const MAX_PAGE: usize = 64 * 1024;
-/// Ports web interrogés, et s'ils parlent TLS.
-const WEB_PORTS: &[(u16, bool)] = &[
-    (80, false),
-    (443, true),
-    (8006, true),
-    (8007, true),
-    (8123, false),
-    (8080, false),
-    (8443, true),
-    (5001, true),
-    (5000, false),
-];
+/// Ports où chercher une API compatible OpenAI quand la page d'accueil ne dit rien.
+const MODEL_API_PORTS: &[u16] = &[1234, 4000, 8000, 8080];
 
 /// Page d'accueil web la plus probable d'un équipement, d'après ses ports ouverts.
 pub fn web_url(ip: Ipv4Addr, ports: &[u16]) -> String {
-    match WEB_PORTS.iter().find(|(port, _)| ports.contains(port)) {
-        Some((443, _)) => format!("https://{ip}/"),
-        Some((port, tls)) if *port != 80 => format!("{}://{ip}:{port}/", if *tls { "https" } else { "http" }),
-        _ => format!("http://{ip}/"),
+    match SERVICES.iter().find(|s| s.web != Web::No && ports.contains(&s.port)) {
+        Some(s) => page_url(ip, s.port, s.web),
+        None => format!("http://{ip}/"),
+    }
+}
+
+fn page_url(ip: Ipv4Addr, port: u16, web: Web) -> String {
+    match (port, web) {
+        (80, _) => format!("http://{ip}/"),
+        (443, _) => format!("https://{ip}/"),
+        (_, Web::Https) => format!("https://{ip}:{port}/"),
+        _ => format!("http://{ip}:{port}/"),
     }
 }
 
@@ -54,6 +52,10 @@ pub struct Page {
     pub server: String,
     /// Domaine annoncé par l'authentification HTTP ; contient souvent le modèle.
     pub realm: String,
+    /// Début de la réponse quand elle n'a pas de titre (API, texte brut).
+    pub text: String,
+    /// Logiciel reconnu à son API de modèles.
+    pub model_api: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -156,8 +158,44 @@ const VENDORS: &[(&str, &str, DeviceKind)] = &[
     ("sony interactive", "PlayStation", Iot),
 ];
 
+/// Logiciels reconnus sur les pages web, avec leur appartenance aux outils IA.
+pub fn software(e: &Evidence<'_>) -> Vec<(&'static str, bool)> {
+    let mut found = Vec::new();
+    for page in &e.pages {
+        let text = format!("{} | {} | {} | {}", page.title, page.server, page.realm, page.text).to_lowercase();
+        let named = SOFTWARE.iter().find(|(word, ..)| services::contains_word(&text, word));
+        let hit = named
+            .map(|(_, name, ai)| (*name, *ai))
+            .or(page.model_api.map(|name| (name, true)));
+        if let Some(hit) = hit
+            && !found.contains(&hit)
+        {
+            found.push(hit);
+        }
+    }
+    found
+}
+
 pub fn identify(e: &Evidence<'_>) -> Option<Identity> {
     let mut found = role(e);
+    // Des services reconnus décrivent mieux une machine que « Linux » ou « PC ».
+    let services = software(e);
+    let generic = found
+        .as_ref()
+        .is_none_or(|f| f.model.starts_with("Linux") || f.model == "FreeBSD");
+    if generic && !services.is_empty() {
+        let role = if services.iter().any(|(_, ai)| *ai) {
+            "Serveur IA"
+        } else {
+            "Serveur homelab"
+        };
+        let names: Vec<_> = services.iter().map(|(name, _)| *name).collect();
+        found = Some(identity(
+            role,
+            Computer,
+            &format!("services reconnus : {}", names.join(", ")),
+        ));
+    }
     // Le matériel complète le rôle : « Home Assistant · Raspberry Pi ».
     let pi_clue = if e.vendor.is_some_and(|v| v.to_lowercase().contains("raspberry pi")) {
         Some("fabricant de la carte réseau")
@@ -272,7 +310,8 @@ fn role(e: &Evidence<'_>) -> Option<Identity> {
     if has(3389) && has(445) {
         return Some(identity("PC Windows", Computer, "ports 445 et 3389"));
     }
-    if has(9100) {
+    // 9100 avec SSH est plutôt Node Exporter sur un serveur.
+    if has(9100) && !has(22) {
         let model = if vendor.is_empty() {
             "Imprimante".into()
         } else {
@@ -362,10 +401,42 @@ async fn fetch_page(client: &Client, url: String) -> Option<Page> {
     };
     let (server, realm) = (header("server"), header("www-authenticate"));
     let body = read_limited(response).await;
+    let title = tag(&body, "title");
+    let text = if title.is_empty() { clean(&body) } else { String::new() };
     Some(Page {
-        title: tag(&body, "title"),
+        title,
         server,
         realm,
+        text,
+        model_api: None,
+    })
+}
+
+/// Logiciel qui sert des modèles à l'adresse standard `/v1/models`.
+async fn model_api(client: &Client, base: &str, port: u16) -> Option<&'static str> {
+    let response = client
+        .get(format!("{base}v1/models"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    model_server(&read_limited(response).await, port)
+}
+
+fn model_server(body: &str, port: u16) -> Option<&'static str> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let models = json.get("data")?.as_array()?;
+    let owner = models
+        .first()
+        .and_then(|m| m.get("owned_by")?.as_str())
+        .unwrap_or_default();
+    Some(match owner {
+        "vllm" => "vLLM",
+        "llamacpp" => "llama.cpp",
+        _ if port == 1234 => "LM Studio",
+        _ if json.get("object")?.as_str()? == "list" => "API compatible OpenAI",
+        _ => return None,
     })
 }
 
@@ -381,17 +452,20 @@ async fn ssh_banner(ip: Ipv4Addr) -> Option<String> {
     timeout(Duration::from_secs(2), read).await.ok()?
 }
 
+async fn read_service(client: &Client, ip: Ipv4Addr, port: u16, web: Web) -> Option<Page> {
+    let url = page_url(ip, port, web);
+    let mut page = fetch_page(client, url.clone()).await?;
+    if MODEL_API_PORTS.contains(&port) {
+        page.model_api = model_api(client, &url, port).await;
+    }
+    Some(page)
+}
+
 /// Relève la bannière SSH et les pages d'accueil des ports ouverts.
 pub async fn collect(ip: Ipv4Addr, ports: &[u16], client: &Client) -> (Option<String>, Vec<Page>) {
-    let pages = WEB_PORTS
-        .iter()
-        .filter(|(port, _)| ports.contains(port))
-        .map(|(port, tls)| {
-            fetch_page(
-                client,
-                format!("{}://{ip}:{port}/", if *tls { "https" } else { "http" }),
-            )
-        });
+    let open = SERVICES.iter().filter(|s| s.web != Web::No && ports.contains(&s.port));
+    // Rassemblées d'avance : une itération paresseuse rendrait ce futur non `Send`.
+    let pages: Vec<_> = open.map(|s| read_service(client, ip, s.port, s.web)).collect();
     let banner = async {
         if ports.contains(&22) {
             ssh_banner(ip).await
@@ -399,17 +473,17 @@ pub async fn collect(ip: Ipv4Addr, ports: &[u16], client: &Client) -> (Option<St
             None
         }
     };
-    let (banner, pages) = tokio::join!(banner, join_all(pages));
+    let (banner, pages): (_, Vec<_>) = tokio::join!(banner, stream::iter(pages).buffered(8).collect());
     (banner, pages.into_iter().flatten().collect())
 }
 
 /// Interroge les équipements UPnP du réseau local (box, téléviseurs, enceintes, NAS…).
 /// Sans effet si le réseau scanné n'est pas directement connecté.
-pub async fn upnp_devices(network: Ipv4Net) -> HashMap<Ipv4Addr, Upnp> {
+pub async fn upnp_devices(range: &IpRange) -> HashMap<Ipv4Addr, Upnp> {
     let local = net::interfaces()
         .unwrap_or_default()
         .into_iter()
-        .find(|i| i.net.contains(&network) || network.contains(&i.net.trunc()));
+        .find(|i| range.overlaps(i.net));
     let Some(local) = local else { return HashMap::new() };
     let locations = ssdp_search(local.net.addr()).await.unwrap_or_default();
     let Ok(client) = web_client() else {
@@ -417,7 +491,7 @@ pub async fn upnp_devices(network: Ipv4Net) -> HashMap<Ipv4Addr, Upnp> {
     };
     let described = locations
         .into_iter()
-        .filter(|(ip, _)| network.contains(ip))
+        .filter(|(ip, _)| range.contains(*ip))
         .map(|(ip, url)| {
             let client = &client;
             async move { Some((ip, describe(client, url).await?)) }
@@ -484,7 +558,7 @@ mod tests {
         vec![Page {
             title: title.into(),
             server: server.into(),
-            realm: String::new(),
+            ..Default::default()
         }]
     }
 
@@ -599,6 +673,51 @@ mod tests {
             .unwrap(),
             "Box internet (ACME & Co X [31m1)"
         );
+    }
+
+    #[test]
+    fn recognises_homelab_and_ai_services() {
+        let ollama = Page {
+            text: "Ollama is running".into(),
+            ..Default::default()
+        };
+        let mut pages = page("Open WebUI", "uvicorn");
+        pages.push(ollama);
+        let banner = Some("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13".to_owned());
+        let e = Evidence {
+            ports: &[22, 3000, 9100, 11434],
+            ssh_banner: banner.clone(),
+            pages,
+            ..Default::default()
+        };
+        assert_eq!(software(&e), [("Open WebUI", true), ("Ollama", true)]);
+        let found = identify(&e).unwrap();
+        assert_eq!((found.model.as_str(), found.kind), ("Serveur IA", Computer));
+
+        let e = Evidence {
+            ports: &[22, 9100],
+            ssh_banner: banner,
+            pages: page("Jellyfin", ""),
+            ..Default::default()
+        };
+        assert_eq!(identify(&e).unwrap().model, "Serveur homelab");
+        // Un rôle précis reste prioritaire sur les services hébergés.
+        let nas = Evidence {
+            vendor: Some("Synology Incorporated"),
+            pages: page("Jellyfin", ""),
+            ..Default::default()
+        };
+        assert_eq!(identify(&nas).unwrap().model, "NAS Synology");
+    }
+
+    #[test]
+    fn recognises_model_apis() {
+        let list = |owner: &str| format!(r#"{{"object":"list","data":[{{"id":"m","owned_by":"{owner}"}}]}}"#);
+        assert_eq!(model_server(&list("vllm"), 8000), Some("vLLM"));
+        assert_eq!(model_server(&list("llamacpp"), 8080), Some("llama.cpp"));
+        assert_eq!(model_server(&list("organization_owner"), 1234), Some("LM Studio"));
+        assert_eq!(model_server(&list("x"), 8000), Some("API compatible OpenAI"));
+        assert_eq!(model_server("<html>", 8000), None);
     }
 
     #[test]

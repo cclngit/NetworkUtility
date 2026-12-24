@@ -12,27 +12,23 @@ use std::{
 
 use anyhow::{Result, bail};
 use futures::{StreamExt, stream};
-use ipnet::Ipv4Net;
 use tokio::{net::TcpStream, sync::mpsc::UnboundedSender, time::timeout};
 
 use crate::{
     device::{Device, DeviceKind},
     identify::{self, Evidence},
-    net,
+    net::{self, IpRange},
+    services,
 };
 
-pub const DEFAULT_PORTS: &[u16] = &[
-    21, 22, 23, 53, 80, 139, 443, 445, 515, 548, 554, 631, 1400, 1883, 3389, 5000, 5001, 5900, 8006, 8007, 8008, 8009,
-    8080, 8123, 8291, 8443, 8728, 9100, 32400, 62078,
-];
 const DISCOVERY_PORTS: &[u16] = &[22, 80, 443, 445];
 /// macOS limite par défaut un processus à 256 fichiers ouverts, sockets comprises.
 const CONCURRENCY: usize = 128;
-const MAX_HOSTS: usize = 4096;
+const MAX_HOSTS: u64 = 4096;
 
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
-    pub network: Ipv4Net,
+    pub range: IpRange,
     pub ports: Vec<u16>,
     pub timeout: Duration,
     /// Les plages publiques sont refusées sans cet accord explicite.
@@ -40,10 +36,10 @@ pub struct ScanOptions {
 }
 
 impl ScanOptions {
-    pub fn new(network: Ipv4Net) -> Self {
+    pub fn new(range: IpRange) -> Self {
         Self {
-            network,
-            ports: DEFAULT_PORTS.to_vec(),
+            range,
+            ports: services::default_ports(),
             timeout: Duration::from_millis(500),
             allow_public: false,
         }
@@ -101,15 +97,14 @@ async fn probe_all(
 }
 
 pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progress>>) -> Result<Vec<Device>> {
-    let network = options.network;
-    if !options.allow_public && !net::is_private(network) {
-        bail!("{network} n'est pas un réseau privé ; scan refusé sans autorisation explicite");
+    let range = options.range;
+    if !options.allow_public && !range.is_private() {
+        bail!("{range} n'est pas un réseau privé ; scan refusé sans autorisation explicite");
     }
-    // Le compte vient du préfixe : ne jamais énumérer un /0 pour découvrir qu'il est trop grand.
-    if network.prefix_len() < 20 {
-        bail!("{network} est trop grand (maximum {MAX_HOSTS} adresses, soit un /20)");
+    if range.count() > MAX_HOSTS {
+        bail!("{range} est trop grand (maximum {MAX_HOSTS} adresses)");
     }
-    let hosts: Vec<Ipv4Addr> = network.hosts().collect();
+    let hosts: Vec<Ipv4Addr> = range.addresses().collect();
     let pairs = |ips: &[Ipv4Addr], ports: &[u16]| -> Vec<_> {
         // Par port puis par hôte, pour ne pas concentrer les connexions sur un équipement.
         ports
@@ -138,7 +133,7 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     let ips: Vec<_> = alive.keys().copied().collect();
     let (probes, upnp) = tokio::join!(
         probe_all(pairs(&ips, &options.ports), options.timeout, "Ports", progress.as_ref()),
-        identify::upnp_devices(network),
+        identify::upnp_devices(&range),
     );
     for (ip, port, result) in probes {
         if result == Probe::Open {
@@ -168,6 +163,7 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     pages,
                     upnp,
                 };
+                let services = identify::software(&evidence);
                 let found = identify::identify(&evidence);
                 Device {
                     ip: Some(ip),
@@ -180,13 +176,14 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     model: found.map(|f| f.model),
                     hostname,
                     vendor,
+                    services: services.iter().map(|(name, _)| (*name).to_owned()).collect(),
                     ports,
                     last_seen: now,
                 }
             }
         })
         // Chaque équipement peut ouvrir plusieurs connexions ; voir CONCURRENCY.
-        .buffer_unordered(12);
+        .buffer_unordered(6);
     let mut out = Vec::with_capacity(total);
     while let Some(device) = devices.next().await {
         out.push(device);
@@ -210,12 +207,13 @@ pub async fn scan_ports(
     allow_public: bool,
     progress: Option<UnboundedSender<Progress>>,
 ) -> Result<Vec<u16>> {
-    if !allow_public && !net::is_private(ip.into()) {
+    if !allow_public && !IpRange::from(ip).is_private() {
         bail!("{ip} n'est pas une adresse privée ; scan refusé sans autorisation explicite");
     }
     // Les ports courants d'abord, pour obtenir vite l'essentiel.
-    let rest = (1..=u16::MAX).filter(|port| !DEFAULT_PORTS.contains(port));
-    let ports = DEFAULT_PORTS.iter().copied().chain(rest);
+    let common = services::default_ports();
+    let rest = (1..=u16::MAX).filter(|port| !common.contains(port));
+    let ports = common.iter().copied().chain(rest);
     Ok(open_ports(ip, ports, progress.as_ref()).await)
 }
 
@@ -233,48 +231,6 @@ async fn open_ports(
         .collect();
     open.sort_unstable();
     open
-}
-
-/// Service habituel d'un port ; rien ne garantit que ce soit lui qui réponde.
-pub fn service_name(port: u16) -> &'static str {
-    match port {
-        21 => "FTP",
-        22 => "SSH",
-        23 => "Telnet",
-        25 | 465 | 587 => "SMTP",
-        53 => "DNS",
-        80 | 8080 => "HTTP",
-        110 | 995 => "POP3",
-        111 => "RPC",
-        135 => "RPC Windows",
-        139 | 445 => "Partage de fichiers (SMB)",
-        143 | 993 => "IMAP",
-        389 | 636 => "LDAP",
-        443 | 8443 => "HTTPS",
-        515 | 631 | 9100 => "Impression",
-        548 => "Partage Apple (AFP)",
-        554 => "Vidéo (RTSP)",
-        1883 | 8883 => "MQTT",
-        2049 => "NFS",
-        2375 | 2376 => "Docker",
-        3128 => "Proxy",
-        3306 => "MySQL",
-        3389 => "Bureau à distance (RDP)",
-        5432 => "PostgreSQL",
-        5900 => "VNC",
-        5985 | 5986 => "WinRM",
-        6379 => "Redis",
-        8006 => "Proxmox VE",
-        8007 => "Proxmox Backup Server",
-        8009 => "Google Cast",
-        8123 => "Home Assistant",
-        8291 => "MikroTik WinBox",
-        8728 | 8729 => "API MikroTik",
-        27017 => "MongoDB",
-        32400 => "Plex",
-        62078 => "Synchronisation Apple",
-        _ => "",
-    }
 }
 
 async fn reverse_dns(ip: Ipv4Addr) -> Option<String> {

@@ -110,7 +110,7 @@ jobs:
       # Une archive conserve les droits d'exécution, que les artefacts GitHub perdent.
       - name: Archive
         run: |
-          cp README.md dist/
+          cp README.md LICENSE dist/
           if [ "$RUNNER_OS" = Windows ]; then
             (cd dist && 7z a "../netutil-${{ matrix.name }}.zip" .)
           else

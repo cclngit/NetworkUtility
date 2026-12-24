@@ -1,4 +1,4 @@
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::{collections::HashMap, fmt, net::Ipv4Addr, str::FromStr};
 
 use anyhow::{Result, bail};
 use ipnet::Ipv4Net;
@@ -56,30 +56,113 @@ pub async fn default_gateway() -> Option<Ipv4Addr> {
     gateway.ipv4.first().copied()
 }
 
-/// Accepte `192.168.1.0/24` ou une adresse seule.
-pub fn parse_network(text: &str) -> Result<Ipv4Net> {
-    let text = text.trim();
-    if let Ok(ip) = text.parse::<Ipv4Addr>() {
-        return Ok(ip.into());
+/// Suite d'adresses à scanner. S'écrit `192.168.1.0/24`, `192.168.1.10-192.168.1.50`,
+/// `192.168.1.10-50` ou une adresse seule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IpRange {
+    first: Ipv4Addr,
+    last: Ipv4Addr,
+    label: String,
+}
+
+impl IpRange {
+    /// Calculé sans énumérer : une plage peut couvrir tout IPv4.
+    pub fn count(&self) -> u64 {
+        u64::from(self.last.to_bits()) - u64::from(self.first.to_bits()) + 1
     }
-    match text.parse::<Ipv4Net>() {
-        Ok(net) => Ok(net.trunc()),
-        Err(_) => bail!("réseau invalide : « {text} » (exemple : 192.168.1.0/24)"),
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        (self.first..=self.last).contains(&ip)
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = Ipv4Addr> {
+        (self.first.to_bits()..=self.last.to_bits()).map(Ipv4Addr::from_bits)
+    }
+
+    /// Vrai si toute la plage tient dans un même bloc privé, local ou CGNAT.
+    pub fn is_private(&self) -> bool {
+        [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "127.0.0.0/8",
+            "100.64.0.0/10",
+        ]
+        .iter()
+        .map(|block| block.parse::<Ipv4Net>().expect("bloc valide"))
+        .any(|block| block.contains(&self.first) && block.contains(&self.last))
+    }
+
+    /// Vrai si une partie de la plage est directement joignable par ce réseau.
+    pub fn overlaps(&self, net: Ipv4Net) -> bool {
+        self.first <= net.broadcast() && net.network() <= self.last
     }
 }
 
-/// Vrai si toute la plage est privée, locale ou CGNAT.
-pub fn is_private(net: Ipv4Net) -> bool {
-    [
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
-        "127.0.0.0/8",
-        "100.64.0.0/10",
-    ]
-    .iter()
-    .any(|range| range.parse::<Ipv4Net>().unwrap().contains(&net))
+impl From<Ipv4Net> for IpRange {
+    fn from(net: Ipv4Net) -> Self {
+        let net = net.trunc();
+        let (mut first, mut last) = (net.network(), net.broadcast());
+        // Les adresses de réseau et de diffusion ne désignent pas un équipement.
+        if net.prefix_len() < 31 {
+            first = Ipv4Addr::from_bits(first.to_bits() + 1);
+            last = Ipv4Addr::from_bits(last.to_bits() - 1);
+        }
+        Self {
+            first,
+            last,
+            label: net.to_string(),
+        }
+    }
+}
+
+impl From<Ipv4Addr> for IpRange {
+    fn from(ip: Ipv4Addr) -> Self {
+        Self {
+            first: ip,
+            last: ip,
+            label: ip.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for IpRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+impl FromStr for IpRange {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if let Ok(ip) = text.parse::<Ipv4Addr>() {
+            return Ok(ip.into());
+        }
+        if let Ok(net) = text.parse::<Ipv4Net>() {
+            return Ok(net.into());
+        }
+        let range = text.split_once('-').and_then(|(first, last)| {
+            let first: Ipv4Addr = first.trim().parse().ok()?;
+            let last = last.trim();
+            let last = last.parse::<Ipv4Addr>().ok().or_else(|| {
+                let [a, b, c, _] = first.octets();
+                Some(Ipv4Addr::new(a, b, c, last.parse().ok()?))
+            })?;
+            Some((first, last))
+        });
+        match range {
+            Some((first, last)) if first <= last => Ok(Self {
+                first,
+                last,
+                label: format!("{first}-{last}"),
+            }),
+            Some(_) => bail!("plage inversée : « {text} »"),
+            None => bail!("réseau ou plage invalide : « {text} » (exemples : 192.168.1.0/24, 192.168.1.10-50)"),
+        }
+    }
 }
 
 /// Table ARP du système. Vide si elle ne peut pas être lue.
@@ -128,13 +211,34 @@ mod tests {
         }
     }
 
+    fn range(text: &str) -> IpRange {
+        text.parse().unwrap()
+    }
+
     #[test]
-    fn networks() {
-        assert_eq!(parse_network("192.168.1.7/24").unwrap().to_string(), "192.168.1.0/24");
-        assert_eq!(parse_network(" 10.0.0.1 ").unwrap().prefix_len(), 32);
-        assert!(parse_network("chez moi").is_err());
-        assert!(is_private("192.168.1.0/24".parse().unwrap()));
-        assert!(!is_private("8.8.8.0/24".parse().unwrap()));
-        assert!(!is_private("0.0.0.0/0".parse().unwrap()));
+    fn ranges() {
+        assert_eq!(range("192.168.1.7/24").to_string(), "192.168.1.0/24");
+        assert_eq!(range("192.168.1.7/24").count(), 254);
+        assert_eq!(range(" 10.0.0.1 ").count(), 1);
+        assert_eq!(range("192.168.1.10-50").count(), 41);
+        let wide = range("192.168.1.250 - 192.168.2.3");
+        assert_eq!(wide.addresses().count(), 10);
+        assert!(wide.contains("192.168.2.0".parse().unwrap()));
+        assert!(!wide.contains("192.168.2.4".parse().unwrap()));
+        assert_eq!(range("0.0.0.0-255.255.255.255").count(), 1 << 32);
+        for bad in ["chez moi", "192.168.1.50-10", "192.168.1.10-300", "192.168.1.1-", "-5"] {
+            assert!(bad.parse::<IpRange>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn private_ranges() {
+        assert!(range("192.168.1.0/24").is_private());
+        assert!(!range("8.8.8.0/24").is_private());
+        assert!(!range("0.0.0.0/0").is_private());
+        // Les deux bouts sont privés, pas ce qu'il y a entre.
+        assert!(!range("10.0.0.1-192.168.1.1").is_private());
+        assert!(range("192.168.1.200-192.168.2.5").overlaps("192.168.2.0/24".parse().unwrap()));
+        assert!(!range("192.168.1.10-50").overlaps("192.168.2.0/24".parse().unwrap()));
     }
 }

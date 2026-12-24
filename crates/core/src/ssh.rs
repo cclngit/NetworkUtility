@@ -1,7 +1,7 @@
 //! S'appuie sur le client OpenSSH du système (présent sur macOS, Linux et Windows 10+) :
 //! clés, agent, `~/.ssh/config` et `known_hosts` de l'utilisateur s'appliquent tels quels.
 
-use std::{process::Stdio, time::Duration};
+use std::{fmt, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use tokio::{process::Command, time::timeout};
@@ -44,26 +44,128 @@ pub struct SshOutput {
     pub stderr: String,
 }
 
-/// Exécute une commande sans interaction : l'authentification passe par clé ou agent.
-pub async fn run(target: &SshTarget, command: &str, limit: Duration) -> Result<SshOutput> {
-    let child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes"])
-        .args(target.args()?)
-        .arg(command)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = timeout(limit, child)
-        .await
-        .map_err(|_| anyhow::anyhow!("pas de fin de commande SSH après {} s", limit.as_secs()))?
+/// Manière de répondre aux questions de `ssh`.
+#[derive(Clone)]
+pub enum Auth {
+    /// `ssh` interroge directement le terminal de l'utilisateur.
+    Terminal,
+    /// Sans terminal : l'exécutable courant est rappelé par `ssh` (mécanisme `SSH_ASKPASS`) et
+    /// répond à sa place ; il doit donc appeler [`askpass`] au tout début de `main`.
+    Askpass {
+        /// Absent : clés et agent seulement.
+        password: Option<String>,
+        /// Empreinte de clé d'hôte que l'utilisateur vient d'approuver.
+        fingerprint: Option<String>,
+    },
+}
+
+/// Première connexion à cet hôte : l'utilisateur doit approuver son empreinte.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownHost {
+    pub fingerprint: String,
+}
+
+impl fmt::Display for UnknownHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "clé d'hôte inconnue, empreinte {}", self.fingerprint)
+    }
+}
+
+impl std::error::Error for UnknownHost {}
+
+const ASKPASS: &str = "NETUTIL_ASKPASS";
+const PASSWORD: &str = "NETUTIL_ASKPASS_PASSWORD";
+const FINGERPRINT: &str = "NETUTIL_ASKPASS_FINGERPRINT";
+const UNKNOWN_HOST: &str = "netutil-unknown-host ";
+
+/// Rôle de répondeur `SSH_ASKPASS`. `None` au lancement normal ; sinon, code de sortie à renvoyer.
+pub fn askpass() -> Option<u8> {
+    std::env::var_os(ASKPASS)?;
+    let prompt = std::env::args().nth(1).unwrap_or_default();
+    match answer(&prompt, std::env::var(PASSWORD).ok(), std::env::var(FINGERPRINT).ok()) {
+        Ok(reply) => {
+            println!("{reply}");
+            Some(0)
+        }
+        Err(message) => {
+            // `ssh` nous transmet sa sortie d'erreur, que `run` relit.
+            eprintln!("{message}");
+            Some(1)
+        }
+    }
+}
+
+fn answer(prompt: &str, password: Option<String>, approved: Option<String>) -> Result<String, String> {
+    if let Some(fingerprint) = prompt
+        .split_whitespace()
+        .find(|w| w.starts_with("SHA256:"))
+        .map(|w| w.trim_end_matches('.'))
+        && prompt.contains("continue connecting")
+    {
+        // `ssh` accepte l'empreinte comme réponse et la compare lui-même à la clé reçue.
+        return match approved {
+            Some(approved) => Ok(approved),
+            None => Err(format!("{UNKNOWN_HOST}{fingerprint}")),
+        };
+    }
+    // Ne pas livrer le mot de passe à une autre question (phrase secrète d'une clé, code à usage unique).
+    match password {
+        Some(password) if prompt.to_lowercase().contains("password") => Ok(password),
+        _ => Err(String::new()),
+    }
+}
+
+/// Exécute une commande et recueille sa sortie.
+pub async fn run(target: &SshTarget, command: &str, auth: &Auth, limit: Duration) -> Result<SshOutput> {
+    let mut ssh = Command::new("ssh");
+    if let Auth::Askpass { password, fingerprint } = auth {
+        ssh.args(["-o", "NumberOfPasswordPrompts=1", "-o", "StrictHostKeyChecking=ask"]);
+        if password.is_some() {
+            // Sinon, un agent bien garni épuise les essais avant le mot de passe.
+            ssh.args(["-o", "PreferredAuthentications=password,keyboard-interactive"]);
+        }
+        ssh.env("SSH_ASKPASS", std::env::current_exe()?)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env(ASKPASS, "1")
+            .env_remove(PASSWORD)
+            .env_remove(FINGERPRINT);
+        if std::env::var_os("DISPLAY").is_none() {
+            ssh.env("DISPLAY", ":0");
+        }
+        // L'environnement d'un processus n'est lisible que par son propriétaire, contrairement
+        // à ses arguments.
+        if let Some(password) = password {
+            ssh.env(PASSWORD, password);
+        }
+        if let Some(fingerprint) = fingerprint {
+            ssh.env(FINGERPRINT, fingerprint);
+        }
+        ssh.stdin(Stdio::null());
+        // Pas de fenêtre de console éphémère sous Windows (CREATE_NO_WINDOW).
+        #[cfg(windows)]
+        ssh.creation_flags(0x0800_0000);
+    }
+    let child = ssh.args(target.args()?).arg(command).kill_on_drop(true);
+    child.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = child
+        .spawn()
         .context("impossible de lancer le client « ssh » du système")?;
+    let out = timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("pas de fin de commande SSH après {} s", limit.as_secs()))??;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     // 255 est le code réservé par ssh à ses propres erreurs.
     if out.status.code() == Some(255) {
-        let hint = if stderr.contains("Host key verification failed") {
-            "\nClé d'hôte inconnue ou modifiée : ouvrez d'abord une session dans un terminal pour la vérifier."
+        if let Some(fingerprint) = stderr.lines().find_map(|l| l.trim().strip_prefix(UNKNOWN_HOST)) {
+            return Err(UnknownHost {
+                fingerprint: fingerprint.into(),
+            }
+            .into());
+        }
+        let hint = if stderr.contains("IDENTIFICATION HAS CHANGED") {
+            "\nLa clé de cet hôte a changé : réinstallation, ou interception. Vérifiez avant de la retirer de known_hosts."
         } else if stderr.contains("Permission denied") {
-            "\nAucune clé acceptée : configurez une clé SSH, ou ouvrez une session dans un terminal."
+            "\nAccès refusé : vérifiez l'utilisateur et le mot de passe, ou la clé SSH."
         } else {
             ""
         };
@@ -98,6 +200,25 @@ pub const BACKUP_COMMANDS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_only_the_expected_questions() {
+        let pass = || Some("secret".to_owned());
+        assert_eq!(answer("admin@10.0.0.1's password: ", pass(), None).unwrap(), "secret");
+        assert_eq!(answer("(admin@10.0.0.1) Password: ", pass(), None).unwrap(), "secret");
+        assert!(answer("Enter passphrase for key '/k': ", pass(), None).is_err());
+        assert!(answer("Verification code: ", pass(), None).is_err());
+        assert!(answer("password: ", None, None).is_err());
+
+        let host = "The authenticity of host 'h' can't be established.\n\
+                    ED25519 key fingerprint is: SHA256:abc\n\
+                    Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+        assert_eq!(
+            answer(host, pass(), None).unwrap_err(),
+            "netutil-unknown-host SHA256:abc"
+        );
+        assert_eq!(answer(host, pass(), Some("SHA256:abc".into())).unwrap(), "SHA256:abc");
+    }
 
     #[test]
     fn rejects_option_injection() {
