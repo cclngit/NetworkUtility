@@ -38,6 +38,18 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       version: ${{ needs.version.outputs.version }}
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
 
   publish:
     needs: [version, build]
@@ -61,7 +73,13 @@ jobs:
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
           cd "$RUNNER_TEMP/dist"
           sha256sum netutil-* > SHA256SUMS.txt
-          test "$(wc -l < SHA256SUMS.txt)" -eq 5
+          # Cinq archives, et sept installateurs : deux exe, un pkg, deux deb et deux rpm.
+          test "$(wc -l < SHA256SUMS.txt)" -eq 12
+      # L'application n'installe une mise à jour que si cette signature est valide.
+      - name: Signature de la version
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: scripts/sign-release.sh "$RUNNER_TEMP/dist/SHA256SUMS.txt"
       - name: Commit de version et tag
         run: |
           scripts/set-version.sh "$VERSION"

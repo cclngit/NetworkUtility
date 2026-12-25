@@ -1,7 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::ErrorKind,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
 };
 
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::device::{Device, DeviceKind, Key, Mac};
-use crate::{hints::is_random_name, identify::precision};
+use crate::{hints::is_random_name, identify::precision, net::IpRange};
 
 /// Équipements connus, conservés en JSON dans le dossier de données de l'utilisateur
 /// (ou dans `NETUTIL_DATA_DIR`).
@@ -97,10 +98,27 @@ impl Inventory {
         Ok((inventory, value))
     }
 
-    /// Intègre un scan. L'adresse MAC identifie un équipement ; à défaut, son IP. Une MAC vue à
-    /// plusieurs adresses (répéteur Wi-Fi, machine à plusieurs IP) n'identifie rien sans l'IP.
+    /// Intègre le scan de `range`. Les équipements connus qui n'y ont pas répondu sont gardés, mais
+    /// hors ligne et en fin de liste ; un autre réseau n'est pas concerné.
     /// `tested` : ports vérifiés par ce scan. Les autres ports déjà connus sont conservés.
-    pub fn merge(&mut self, found: Vec<Device>, tested: &[u16]) {
+    pub fn record_scan(&mut self, range: &IpRange, found: Vec<Device>, tested: &[u16]) {
+        let present: HashSet<Ipv4Addr> = found.iter().filter_map(|d| d.ip).collect();
+        self.merge(found, tested);
+        for device in &mut self.devices {
+            if device.ip.is_some_and(|ip| range.contains(ip) && !present.contains(&ip)) {
+                device.offline = true;
+            }
+        }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
+        self.devices.sort_by_key(|d| (d.offline, d.ip.is_none(), d.ip));
+    }
+
+    /// L'adresse MAC identifie un équipement ; à défaut, son IP. Une MAC vue à
+    /// plusieurs adresses (répéteur Wi-Fi, machine à plusieurs IP) n'identifie rien sans l'IP.
+    fn merge(&mut self, found: Vec<Device>, tested: &[u16]) {
         let count = |devices: &[Device]| {
             let mut counts: HashMap<Mac, usize> = HashMap::new();
             for mac in devices.iter().filter_map(|d| d.mac) {
@@ -131,6 +149,7 @@ impl Inventory {
             for (i, old) in self.devices.iter_mut().enumerate() {
                 if Some(i) != index && old.ip == new.ip {
                     old.ip = None;
+                    old.offline = true;
                 }
             }
             match index {
@@ -161,6 +180,7 @@ impl Inventory {
                     old.endpoints.sort_by_key(|e| e.port);
                     old.endpoints.dedup_by_key(|e| e.port);
                     old.last_seen = new.last_seen;
+                    old.offline = false;
                 }
                 None => self.devices.push(new),
             }
@@ -169,7 +189,7 @@ impl Inventory {
         // l'utilisateur a renseigné.
         self.devices
             .retain(|d| d.ip.is_some() || d.mac.is_some() || d.name.is_some() || d.hardware.is_some());
-        self.devices.sort_by_key(|d| (d.ip.is_none(), d.ip));
+        self.sort();
     }
 
     /// Retrouve une fiche, même si son IP a changé ou si sa MAC a été découverte entre-temps.
@@ -234,6 +254,7 @@ mod tests {
             endpoints: vec![],
             hardware: None,
             last_seen: 1,
+            offline: false,
         }
     }
     const A: &str = "00:00:00:00:00:0a";
@@ -288,6 +309,34 @@ mod tests {
         let known = &inv.devices[0];
         assert_eq!(known.hostname.as_deref(), Some("galaxy-tab-s7"));
         assert_eq!(known.model.as_deref(), Some("Samsung Galaxy Tab S7"));
+    }
+
+    #[test]
+    fn missing_devices_are_kept_offline_at_the_end() {
+        let range = "10.0.0.0/24".parse().unwrap();
+        let mut inv = Inventory::default();
+        let other = device("192.168.1.2", None);
+        inv.record_scan(
+            &range,
+            vec![device("10.0.0.2", Some(A)), device("10.0.0.3", Some(B)), other],
+            &[],
+        );
+        assert!(inv.devices.iter().all(|d| !d.offline));
+        inv.record_scan(&range, vec![device("10.0.0.3", Some(B))], &[]);
+        let state = |inv: &Inventory| -> Vec<_> {
+            let devices = inv.devices.iter();
+            devices.map(|d| (d.ip.unwrap().to_string(), d.offline)).collect()
+        };
+        let expected = [("10.0.0.3", false), ("192.168.1.2", false), ("10.0.0.2", true)];
+        assert_eq!(state(&inv), expected.map(|(ip, off)| (ip.to_owned(), off)));
+        // De retour, à une autre adresse.
+        inv.record_scan(
+            &range,
+            vec![device("10.0.0.9", Some(A)), device("10.0.0.3", Some(B))],
+            &[],
+        );
+        assert!(inv.devices.iter().all(|d| !d.offline));
+        assert_eq!(inv.devices.len(), 3);
     }
 
     #[test]

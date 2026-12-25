@@ -56,6 +56,8 @@ impl DeviceTable {
                 self.rows.reverse();
             }
         }
+        // Tri stable : les équipements hors ligne restent en bas, quel que soit l'ordre choisi.
+        self.rows.sort_by_key(|d| d.offline);
     }
 }
 
@@ -101,6 +103,11 @@ impl TableDelegate for DeviceTable {
         Some(text(self.rows.get(row)?, col).into())
     }
 
+    fn render_tr(&mut self, row: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> Stateful<Div> {
+        let offline = self.rows.get(row).is_some_and(|d| d.offline);
+        div().id(("row", row)).when(offline, |this| this.opacity(0.45))
+    }
+
     fn render_td(
         &mut self,
         row: usize,
@@ -144,6 +151,7 @@ mod tests {
             endpoints: vec![],
             hardware: None,
             last_seen: 0,
+            offline: false,
         };
         let mut table = DeviceTable {
             sort: Some((1, false)),
@@ -152,6 +160,18 @@ mod tests {
         table.set_devices(vec![device("10.0.0.10"), device("10.0.0.9"), device("10.0.1.1")]);
         let ips = |t: &DeviceTable| t.rows.iter().map(|d| text(d, 1)).collect::<Vec<_>>();
         assert_eq!(ips(&table), ["10.0.0.9", "10.0.0.10", "10.0.1.1"]);
+        // Hors ligne : en bas, dans les deux sens de tri.
+        table.devices[1].offline = true;
+        for (descending, expected) in [
+            (false, ["10.0.0.10", "10.0.1.1", "10.0.0.9"]),
+            (true, ["10.0.1.1", "10.0.0.10", "10.0.0.9"]),
+        ] {
+            table.sort = Some((1, descending));
+            table.rebuild();
+            assert_eq!(ips(&table), expected);
+        }
+        table.devices[1].offline = false;
+        table.sort = Some((1, false));
         table.set_filter("10.0.0.");
         assert_eq!(ips(&table), ["10.0.0.9", "10.0.0.10"]);
         assert_eq!(table.total(), 3);
