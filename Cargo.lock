@@ -4904,7 +4904,7 @@ dependencies = [
 
 [[package]]
 name = "netutil-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4915,7 +4915,7 @@ dependencies = [
 
 [[package]]
 name = "netutil-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4936,7 +4936,7 @@ dependencies = [
 
 [[package]]
 name = "netutil-gui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gpui-kit",

@@ -5,6 +5,8 @@ that section as release notes, then moves it under the new version number.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-25
+
 ### Added
 
 - Installers for Windows (`.exe`), macOS (`.pkg`) and Linux (`.deb`, `.rpm`) that set up the desktop
