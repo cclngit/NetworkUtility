@@ -4,7 +4,7 @@
 //! local qui filtre tous ses ports apparaît donc quand même dans la table ARP.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,10 +12,10 @@ use std::{
 
 use anyhow::{Result, bail};
 use futures::{StreamExt, stream};
-use tokio::{net::TcpStream, sync::mpsc::UnboundedSender, time::timeout};
+use tokio::{sync::mpsc::UnboundedSender, time::timeout};
 
 use crate::{
-    device::{Device, DeviceKind, Endpoint},
+    device::{Device, DeviceKind, Endpoint, Mac},
     dns, hints,
     identify::{self, Evidence},
     mdns,
@@ -66,9 +66,9 @@ enum Probe {
 }
 
 async fn probe(ip: Ipv4Addr, port: u16, limit: Duration) -> Probe {
-    match timeout(limit, TcpStream::connect((ip, port))).await {
-        Ok(Ok(_)) => Probe::Open,
-        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Probe::Refused,
+    match net::connect(ip, port, limit).await {
+        Ok(_) => Probe::Open,
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => Probe::Refused,
         _ => Probe::Silent,
     }
 }
@@ -127,14 +127,18 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     // Le ping réveille les téléphones en veille et trouve, derrière un routeur, les machines qui
     // filtrent tous leurs ports. Son TTL distingue Windows des autres systèmes.
     let ttl = ping_all(&hosts, progress.as_ref()).await;
-    let arp = net::arp_table().await;
+    let mut arp = net::arp_table().await;
+    arp.extend(net::own_macs().await);
     let mut alive: BTreeMap<Ipv4Addr, Vec<u16>> = found
         .into_iter()
         .filter(|(.., result)| *result != Probe::Silent)
         .map(|(ip, ..)| (ip, Vec::new()))
         .collect();
-    for ip in hosts.iter().filter(|ip| arp.contains_key(ip) || ttl.contains_key(ip)) {
+    for ip in hosts.iter().filter(|ip| ttl.contains_key(ip)) {
         alive.entry(*ip).or_default();
+    }
+    for ip in silent(&hosts, &arp, &alive) {
+        alive.entry(ip).or_default();
     }
 
     let ips: Vec<_> = alive.keys().copied().collect();
@@ -255,6 +259,18 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
     Ok(out)
 }
 
+/// Équipements muets, connus seulement par la table ARP. Elle garde quelques minutes l'ancienne
+/// adresse d'un équipement qui vient d'en changer : ignorer celle dont la MAC répond ailleurs.
+fn silent(hosts: &[Ipv4Addr], arp: &HashMap<Ipv4Addr, Mac>, alive: &BTreeMap<Ipv4Addr, Vec<u16>>) -> Vec<Ipv4Addr> {
+    let answering: HashSet<Mac> = alive.keys().filter_map(|ip| arp.get(ip).copied()).collect();
+    let stale = |ip: &Ipv4Addr| arp.get(ip).is_none_or(|mac| answering.contains(mac));
+    hosts
+        .iter()
+        .copied()
+        .filter(|ip| !alive.contains_key(ip) && !stale(ip))
+        .collect()
+}
+
 async fn ping_all(hosts: &[Ipv4Addr], progress: Option<&UnboundedSender<Progress>>) -> BTreeMap<Ipv4Addr, u8> {
     let mut results = stream::iter(hosts.to_vec())
         .map(|ip| async move { (ip, windows::ping(ip).await) })
@@ -343,6 +359,15 @@ mod tests {
                 .any(|e| e.port == port)
         );
         assert!(scan_ports(Ipv4Addr::new(8, 8, 8, 8), false, None).await.is_err());
+    }
+
+    #[test]
+    fn ignores_the_former_address_of_a_device() {
+        let ip = |last| Ipv4Addr::new(10, 0, 0, last);
+        let (moved, asleep) = (Mac([0, 0, 0, 0, 0, 1]), Mac([0, 0, 0, 0, 0, 2]));
+        let arp = HashMap::from([(ip(1), moved), (ip(2), moved), (ip(3), asleep)]);
+        let alive = BTreeMap::from([(ip(2), vec![])]);
+        assert_eq!(silent(&[ip(1), ip(2), ip(3), ip(4)], &arp, &alive), [ip(3)]);
     }
 
     #[tokio::test]

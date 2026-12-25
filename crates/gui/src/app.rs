@@ -17,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use netutil_core::{
-    Device, Endpoint, Inventory, IpRange, Settings,
+    Device, Endpoint, Inventory, IpRange, Key, Settings,
     http::{self, HttpRequest},
     identify, net,
     scan::{self, Progress, ScanOptions},
@@ -30,7 +30,7 @@ use netutil_core::{
 };
 use tokio::{runtime::Handle, sync::mpsc, task::AbortHandle};
 
-use crate::table::{DeviceTable, key};
+use crate::table::DeviceTable;
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 const SSH_PRESETS: [(&str, &str); 4] = [
@@ -42,7 +42,7 @@ const SSH_PRESETS: [(&str, &str); 4] = [
 
 /// Scan de tous les ports d'un équipement, en cours.
 struct PortScan {
-    device: String,
+    device: Key,
     progress: f32,
     abort: AbortHandle,
 }
@@ -59,7 +59,7 @@ struct SshJob {
     password: Option<String>,
     /// Lecture du matériel : la sortie complète la fiche de l'équipement `device`.
     identify: bool,
-    device: String,
+    device: Key,
 }
 
 pub struct NetApp {
@@ -72,6 +72,7 @@ pub struct NetApp {
     name: Entity<InputState>,
     hardware: Entity<InputState>,
     ssh_user: Entity<InputState>,
+    ssh_port: Entity<InputState>,
     ssh_password: Entity<InputState>,
     ssh_command: Entity<InputState>,
     community: Entity<InputState>,
@@ -92,6 +93,7 @@ pub struct NetApp {
     output: Entity<TextareaState>,
     output_title: SharedString,
     scanning: Option<Progress>,
+    scan_abort: Option<AbortHandle>,
     port_scan: Option<PortScan>,
     /// Une seule action à la fois, pour que le résultat affiché soit sans ambiguïté.
     busy: bool,
@@ -120,6 +122,7 @@ impl NetApp {
         let name = input("Nom de l'équipement", String::new());
         let hardware = input("Matériel (ex. Radxa ROCK 5B)", String::new());
         let ssh_user = input("Utilisateur", settings.ssh_user.clone());
+        let ssh_port = input("22", String::new());
         let ssh_password = input("Mot de passe (facultatif)", String::new());
         let ssh_command = input("Commande", String::new());
         let timeout = input("500", settings.timeout_ms.to_string());
@@ -196,6 +199,7 @@ impl NetApp {
             name,
             hardware,
             ssh_user,
+            ssh_port,
             ssh_password,
             ssh_command,
             community,
@@ -215,6 +219,7 @@ impl NetApp {
             output,
             output_title: "Résultat".into(),
             scanning: None,
+            scan_abort: None,
             port_scan: None,
             busy: false,
             _subscriptions: subscriptions,
@@ -236,19 +241,8 @@ impl NetApp {
 
     fn show_inventory(&mut self, inventory: Inventory, cx: &mut Context<Self>) {
         if let Some(current) = &self.selected {
-            let id = key(current);
-            // Une MAC découverte après coup change la clé : l'IP sert alors de repli.
-            self.selected = inventory
-                .devices
-                .iter()
-                .find(|d| key(d) == id)
-                .or_else(|| {
-                    inventory
-                        .devices
-                        .iter()
-                        .find(|d| current.mac.is_none() && d.ip == current.ip)
-                })
-                .cloned();
+            let index = inventory.position(&current.key());
+            self.selected = index.map(|i| inventory.devices[i].clone());
         }
         self.table
             .update(cx, |table, _| table.delegate_mut().set_devices(inventory.devices));
@@ -257,9 +251,9 @@ impl NetApp {
 
     /// Les lignes ont bougé : replace la surbrillance sur l'équipement choisi.
     fn sync_selection(&mut self, cx: &mut Context<Self>) {
-        let id = self.selected.as_ref().map(key);
+        let id = self.selected.as_ref().map(Device::key);
         self.table.update(cx, |table, cx| {
-            let row = table.delegate().rows.iter().position(|d| Some(key(d)) == id);
+            let row = table.delegate().rows.iter().position(|d| Some(d.key()) == id);
             match row {
                 Some(row) if table.selected_row() != Some(row) => table.set_selected_row(row, cx),
                 None => table.clear_selection(cx),
@@ -271,7 +265,7 @@ impl NetApp {
     }
 
     fn select(&mut self, device: Option<Device>, window: &mut Window, cx: &mut Context<Self>) {
-        if device.as_ref().map(key) == self.selected.as_ref().map(key) {
+        if device.as_ref().map(Device::key) == self.selected.as_ref().map(Device::key) {
             return;
         }
         let name = device.as_ref().and_then(|d| d.name.clone()).unwrap_or_default();
@@ -284,6 +278,11 @@ impl NetApp {
         // Un secret saisi pour un équipement ne doit pas partir vers le suivant.
         self.ssh_password.update(cx, |s, cx| s.set_value("", window, cx));
         self.header.update(cx, |s, cx| s.set_value("", window, cx));
+        self.body.update(cx, |s, cx| s.set_value("", window, cx));
+        self.community.update(cx, |s, cx| s.set_value("public", window, cx));
+        // Réglages propres à l'équipement précédent.
+        self.ssh_port.update(cx, |s, cx| s.set_value("", window, cx));
+        self.insecure = false;
         self.selected = device;
         cx.notify();
     }
@@ -295,9 +294,9 @@ impl NetApp {
         change: impl FnOnce(&mut Inventory, usize),
     ) {
         let Some(device) = &self.selected else { return };
-        let id = key(device);
+        let id = device.key();
         let result = Inventory::edit(|inventory| {
-            let index = inventory.find(&id)?.context("équipement absent de l'inventaire")?;
+            let index = inventory.position(&id).context("équipement absent de l'inventaire")?;
             change(inventory, index);
             Ok(())
         });
@@ -340,6 +339,7 @@ impl NetApp {
         let tested = options.ports.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task = self.runtime.spawn(scan::scan(options, Some(tx)));
+        self.scan_abort = Some(task.abort_handle());
         cx.spawn_in(window, async move |this, cx| {
             while let Some(progress) = rx.recv().await {
                 this.update(cx, |this, cx| {
@@ -347,9 +347,14 @@ impl NetApp {
                     cx.notify();
                 })?;
             }
-            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let result = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.scanning = None;
+                (this.scanning, this.scan_abort) = (None, None);
+                cx.notify();
+                let result = match result {
+                    Err(e) if e.is_cancelled() => return,
+                    result => result.map_err(anyhow::Error::from).and_then(|r| r),
+                };
                 let count = result.as_ref().map_or(0, Vec::len);
                 let merged = result.and_then(|devices| {
                     Inventory::edit(|inventory| {
@@ -365,10 +370,17 @@ impl NetApp {
                     }
                     Err(e) => window.push_notification(Notification::error(format!("{e:#}")), cx),
                 }
-                cx.notify();
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Lance le scan du réseau, ou arrête celui qui tourne.
+    fn toggle_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.scan_abort {
+            Some(abort) => abort.abort(),
+            None => self.scan(window, cx),
+        }
     }
 
     /// Lance le scan de tous les ports de l'équipement choisi, ou arrête celui qui tourne.
@@ -379,7 +391,7 @@ impl NetApp {
         }
         let Some(device) = &self.selected else { return };
         let Some(ip) = device.ip else { return };
-        let (id, label) = (key(device), device.label());
+        let (id, label) = (device.key(), device.label());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task = self.runtime.spawn(scan::scan_ports(ip, false, Some(tx)));
         self.port_scan = Some(PortScan {
@@ -407,7 +419,7 @@ impl NetApp {
                 };
                 let saved = ports.and_then(|ports| {
                     Inventory::edit(|inventory| {
-                        if let Some(i) = inventory.find(&id)? {
+                        if let Some(i) = inventory.position(&id) {
                             inventory.devices[i].ports = ports.iter().map(|e| e.port).collect();
                             inventory.devices[i].endpoints = ports.clone();
                         }
@@ -420,7 +432,7 @@ impl NetApp {
                         let text = format!("{label} : {} port(s) ouvert(s)", ports.len());
                         window.push_notification(Notification::success(text), cx);
                         // Ne pas effacer le résultat d'une autre action ou d'un autre équipement.
-                        if !this.busy && this.selected.as_ref().map(key) == Some(id) {
+                        if !this.busy && this.selected.as_ref().map(Device::key) == Some(id) {
                             this.show_output(format!("{label} · ports ouverts"), ports_text(&ports), window, cx);
                         }
                     }
@@ -532,6 +544,15 @@ impl NetApp {
         if command.is_empty() || self.busy {
             return;
         }
+        let port = self.ssh_port.read(cx).value().trim().to_owned();
+        let port = match port.parse::<u16>() {
+            _ if port.is_empty() => None,
+            Ok(number) if number != 0 => Some(number),
+            _ => {
+                let error = format!("port SSH invalide : « {port} »");
+                return window.push_notification(Notification::error(error), cx);
+            }
+        };
         let user = self.ssh_user.read(cx).value().trim().to_owned();
         let password = self.ssh_password.read(cx).value().to_string();
         let job = SshJob {
@@ -539,12 +560,12 @@ impl NetApp {
             target: SshTarget {
                 host,
                 user: Some(user),
-                port: None,
+                port,
             },
             command,
             password: (!password.is_empty()).then_some(password),
             identify,
-            device: self.selected.as_ref().map(key).unwrap_or_default(),
+            device: self.selected.as_ref().map(Device::key).unwrap_or_default(),
         };
         let risky = ["reboot", "reload", "shutdown", "poweroff", "halt", "reset", "erase"];
         let lower = job.command.to_lowercase();
@@ -620,7 +641,7 @@ impl NetApp {
         let model = hardware.model.clone();
         let saved = Inventory::edit(|inventory| {
             let i = inventory
-                .find(&job.device)?
+                .position(&job.device)
                 .context("équipement absent de l'inventaire")?;
             inventory.devices[i].set_hardware(hardware);
             Ok(())
@@ -628,7 +649,7 @@ impl NetApp {
         match saved {
             Ok((inventory, ())) => {
                 self.show_inventory(inventory, cx);
-                if self.selected.as_ref().map(key).as_ref() == Some(&job.device) {
+                if self.selected.as_ref().map(Device::key).as_ref() == Some(&job.device) {
                     self.hardware.update(cx, |s, cx| s.set_value(model.clone(), window, cx));
                 }
                 window.push_notification(Notification::success(format!("{} : {model}", job.label)), cx);
@@ -734,16 +755,19 @@ impl NetApp {
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let timeout = self.timeout.read(cx).value();
+        // Une copie : un champ invalide ne doit pas laisser les autres à moitié appliqués.
+        let mut settings = self.settings.clone();
         let result = (|| {
             let timeout_ms = timeout.trim().parse().ok().filter(|ms| (50..=10_000).contains(ms));
-            self.settings.timeout_ms = timeout_ms.context("le délai doit être compris entre 50 et 10000 ms")?;
-            self.settings.extra_ports = services::parse_ports(&self.extra_ports.read(cx).value())?;
-            self.settings.ssh_user = self.default_user.read(cx).value().trim().to_owned();
-            self.settings.save()
+            settings.timeout_ms = timeout_ms.context("le délai doit être compris entre 50 et 10000 ms")?;
+            settings.extra_ports = services::parse_ports(&self.extra_ports.read(cx).value())?;
+            settings.ssh_user = self.default_user.read(cx).value().trim().to_owned();
+            settings.save()
         })();
         match result {
             Ok(()) => {
-                let user = self.settings.ssh_user.clone();
+                let user = settings.ssh_user.clone();
+                self.settings = settings;
                 if !user.is_empty() {
                     self.ssh_user.update(cx, |s, cx| s.set_value(user, window, cx));
                 }
@@ -893,9 +917,8 @@ impl NetApp {
             .child(
                 Button::new("scan")
                     .primary()
-                    .label("Scanner")
-                    .loading(self.scanning.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.scan(window, cx))),
+                    .label(if self.scanning.is_some() { "Arrêter" } else { "Scanner" })
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_scan(window, cx))),
             )
             .child(
                 div()
@@ -987,7 +1010,7 @@ impl NetApp {
         // Un scan peut viser un autre équipement que celui affiché : le bouton est alors inactif.
         let port_button = Button::new("ports").small();
         let port_button = match &self.port_scan {
-            Some(scan) if scan.device == key(device) => port_button.label(format!("Arrêter ({:.0} %)", scan.progress)),
+            Some(scan) if scan.device == device.key() => port_button.label(format!("Arrêter ({:.0} %)", scan.progress)),
             other => port_button
                 .label("Scanner les ports")
                 .disabled(other.is_some() || device.ip.is_none()),
@@ -1127,6 +1150,7 @@ impl NetApp {
 
     fn render_ssh(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let user = Input::new(&self.ssh_user).small().aria_label("Utilisateur SSH");
+        let port = Input::new(&self.ssh_port).small().aria_label("Port SSH");
         let password = Input::new(&self.ssh_password)
             .small()
             .mask_toggle()
@@ -1136,7 +1160,8 @@ impl NetApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().w(px(150.)).child(user))
+                    .child(div().w(px(130.)).child(user))
+                    .child(div().w(px(65.)).child(port))
                     .child(div().flex_1().child(password)),
             )
             .child(

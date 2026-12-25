@@ -5,6 +5,23 @@ that section as release notes, then moves it under the new version number.
 
 ## Unreleased
 
+### Added
+
+- The network scan can be stopped, and the SSH port of a device can be chosen, in the desktop app.
+
+### Fixed
+
+- Devices that share a MAC address (behind a Wi-Fi repeater, or with several IP addresses) no longer
+  replace each other in the inventory.
+- A device left without any address can be removed again, and a new device no longer takes the name
+  of an older one that had the same IP address.
+- The desktop app and the command line can no longer overwrite each other's inventory changes.
+- The SSH password is no longer sent to a jump host (`ProxyJump` or `ProxyCommand`).
+- On Windows, scanning all ports of a device that refuses connections takes seconds, not minutes.
+- An iPhone or iPad recognized only by its port is listed as a mobile device.
+- Invalid settings are no longer partly applied, and an unreadable settings file is kept aside.
+- The SNMP community and HTTP body are cleared when another device is selected.
+
 ## 0.1.1 - 2026-12-24
 
 ### Changed

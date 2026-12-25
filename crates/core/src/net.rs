@@ -1,14 +1,20 @@
 use std::{
     collections::HashMap,
-    fmt, io,
+    fmt,
+    io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddrV4},
     str::FromStr,
+    time::Duration,
 };
 
 use anyhow::{Result, bail};
 use ipnet::Ipv4Net;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::{net::UdpSocket, process::Command};
+use tokio::{
+    net::{TcpSocket, TcpStream, UdpSocket},
+    process::Command,
+    time::timeout,
+};
 
 use crate::device::Mac;
 
@@ -37,6 +43,19 @@ pub fn interfaces() -> Result<Vec<Interface>> {
         }
     }
     Ok(list)
+}
+
+/// Adresses MAC de cette machine, que sa propre table ARP ne contient pas.
+pub(crate) async fn own_macs() -> HashMap<Ipv4Addr, Mac> {
+    let list = tokio::task::spawn_blocking(netdev::get_interfaces).await;
+    let mut found = HashMap::new();
+    for interface in list.unwrap_or_default() {
+        let mac = interface.mac_addr.map(|mac| Mac(mac.octets()));
+        if let Some(mac) = mac.filter(|mac| mac.is_unicast()) {
+            found.extend(interface.ipv4.iter().map(|net| (net.addr(), mac)));
+        }
+    }
+    found
 }
 
 /// Adresse de cette machine sur le réseau de `range`. `None` s'il faut passer par un routeur :
@@ -223,6 +242,72 @@ fn parse_arp(text: &str) -> HashMap<Ipv4Addr, Mac> {
         .collect()
 }
 
+/// Connexion TCP. Windows insiste environ deux secondes quand un port est fermé, donc au-delà de
+/// `limit` : le refus passerait pour un silence.
+pub(crate) async fn connect(ip: Ipv4Addr, port: u16, limit: Duration) -> io::Result<TcpStream> {
+    let socket = TcpSocket::new_v4()?;
+    // Une seconde : premier renvoi du système, à conserver si l'attente est plus longue.
+    #[cfg(windows)]
+    if limit <= Duration::from_secs(1) {
+        fail_fast(&socket);
+    }
+    match timeout(limit, socket.connect((ip, port).into())).await {
+        Ok(result) => result,
+        Err(_) => Err(ErrorKind::TimedOut.into()),
+    }
+}
+
+/// Un seul essai de connexion. En cas d'échec du réglage, le scan est seulement plus lent.
+#[cfg(windows)]
+fn fail_fast(socket: &TcpSocket) {
+    use std::{ffi::c_void, os::windows::io::AsRawSocket, ptr::null_mut};
+
+    /// `TCP_INITIAL_RTO_PARAMETERS`
+    #[repr(C)]
+    struct InitialRto {
+        rtt: u16,
+        max_syn_retransmissions: u8,
+    }
+    const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            socket: usize,
+            code: u32,
+            input: *const c_void,
+            input_len: u32,
+            output: *mut c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+            completion: *mut c_void,
+        ) -> i32;
+    }
+
+    // TCP_INITIAL_RTO_UNSPECIFIED_RTT est 0xffff ; 0xfffe et 0xfe signifient « aucun renvoi ».
+    let once = InitialRto {
+        rtt: 0xfffe,
+        max_syn_retransmissions: 0xfe,
+    };
+    let mut returned = 0;
+    // SAFETY : la prise est ouverte, `once` et `returned` vivent pendant l'appel, qui est synchrone
+    // faute de structure `overlapped`.
+    unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_TCP_INITIAL_RTO,
+            (&raw const once).cast(),
+            size_of::<InitialRto>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+            null_mut(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +328,17 @@ mod tests {
             assert_eq!(table.len(), 1, "{text}");
             assert_eq!(table[&Ipv4Addr::new(192, 168, 1, 1)].to_string(), "00:1b:2c:03:04:05");
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_refused_in_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limit = Duration::from_millis(500);
+        assert!(connect(Ipv4Addr::LOCALHOST, port, limit).await.is_ok());
+        drop(listener);
+        let error = connect(Ipv4Addr::LOCALHOST, port, limit).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
     }
 
     fn range(text: &str) -> IpRange {

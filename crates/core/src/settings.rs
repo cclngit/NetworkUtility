@@ -1,4 +1,8 @@
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -45,8 +49,11 @@ impl Settings {
     }
 
     pub fn load() -> Result<Self> {
-        let path = Self::path()?;
-        match fs::read(&path) {
+        Self::read(&Self::path()?)
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        match fs::read(path) {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).with_context(|| format!("paramètres illisibles : {}", path.display()))
             }
@@ -56,13 +63,37 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<()> {
-        inventory::write_json(&Self::path()?, self)
+        self.write(&Self::path()?)
+    }
+
+    /// Un fichier illisible est mis de côté, pour ne pas perdre ce qu'il contenait.
+    fn write(&self, path: &Path) -> Result<()> {
+        if Self::read(path).is_err() {
+            let aside = path.with_extension("illisible.json");
+            fs::rename(path, &aside).with_context(|| format!("copie vers {}", aside.display()))?;
+        }
+        inventory::write_json(path, self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_an_unreadable_file_aside() {
+        let dir = std::env::temp_dir().join(format!("netutil-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, "{ abîmé").unwrap();
+        for _ in 0..2 {
+            Settings::default().write(&path).unwrap();
+            assert_eq!(Settings::read(&path).unwrap(), Settings::default());
+            let aside = fs::read_to_string(dir.join("settings.illisible.json")).unwrap();
+            assert_eq!(aside, "{ abîmé");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn missing_fields_use_defaults() {

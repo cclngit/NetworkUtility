@@ -15,15 +15,6 @@ const COLUMNS: [(&str, &str, f32); 6] = [
     ("ports", "Services et ports", 300.),
 ];
 
-/// Identité stable d'un équipement, utilisable avec `Inventory::find`.
-pub fn key(device: &Device) -> String {
-    device
-        .mac
-        .map(|mac| mac.to_string())
-        .or_else(|| device.ip.map(|ip| ip.to_string()))
-        .unwrap_or_default()
-}
-
 #[derive(Default)]
 pub struct DeviceTable {
     devices: Vec<Device>,
@@ -159,7 +150,7 @@ mod tests {
             ..Default::default()
         };
         table.set_devices(vec![device("10.0.0.10"), device("10.0.0.9"), device("10.0.1.1")]);
-        let ips = |t: &DeviceTable| t.rows.iter().map(key).collect::<Vec<_>>();
+        let ips = |t: &DeviceTable| t.rows.iter().map(|d| text(d, 1)).collect::<Vec<_>>();
         assert_eq!(ips(&table), ["10.0.0.9", "10.0.0.10", "10.0.1.1"]);
         table.set_filter("10.0.0.");
         assert_eq!(ips(&table), ["10.0.0.9", "10.0.0.10"]);
