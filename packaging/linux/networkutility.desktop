@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NetworkUtility
+Comment=Discover, identify and manage network devices
+Comment[fr]=Découvrir, identifier et piloter les équipements d'un réseau
+Exec=netutil-gui
+Icon=network-workgroup
+Categories=Network;System;
+Terminal=false

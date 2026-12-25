@@ -15,11 +15,27 @@ de commande, en Rust, pour macOS, Linux et Windows.
   lui a donné (« Pixel-11-de-Lea »), même si votre ordinateur utilise un autre DNS.
 - **Matériel exact par SSH** : une carte Radxa, Orange Pi ou autre n'annonce souvent rien sur le
   réseau. « Identifier le matériel » lit son modèle sur la machine, sans rien modifier.
-- **Inventaire** persistant, qui suit un équipement par son adresse MAC quand son IP change.
+- **Inventaire** persistant, qui suit un équipement par son adresse MAC quand son IP change. Un
+  équipement absent du dernier scan est gardé, grisé en bas de la liste.
 - **Scan des ports** d'un équipement (65 535 ports TCP), par un bouton ou une commande.
 - **Actions** : SSH, SNMP v2c, Wake-on-LAN, API HTTP.
 
 À n'utiliser que sur des réseaux et équipements que vous administrez ou avez l'accord de tester.
+
+## Installer
+
+La [dernière version](https://github.com/cclngit/NetworkUtility/releases/latest) propose un
+installateur par système. Il installe ensemble l'application et la commande `netutil`.
+
+| Système | Fichier |
+| --- | --- |
+| Windows | `…-setup.exe`, sans droits administrateur |
+| macOS 11 ou plus récent | `….pkg` |
+| Debian, Ubuntu | `….deb` |
+| Fedora, openSUSE | `….rpm` |
+
+Le bouton « Mettre à jour » télécharge la version suivante, vérifie sa signature et l'installe. Les
+archives `.zip` et `.tar.gz` contiennent les mêmes programmes, à utiliser sans installation.
 
 ## Compiler
 
@@ -34,7 +50,6 @@ cargo test --workspace
 Sous Linux, voir les paquets système dans `.github/workflows/build.yml`. Ce workflow produit les
 binaires macOS universel, Windows x64 et Arm, Linux x64 et Arm (onglet Actions, « Artifacts »).
 Leur nom contient le numéro de version, par exemple `netutil-gui-0.1.1.exe`.
-Ils ne sont pas signés par un certificat : macOS et Windows affichent un avertissement.
 
 ## Publier une version
 
@@ -47,6 +62,20 @@ gh workflow run release.yml -f bump=minor
 
 Le numéro augmente seul à partir du dernier tag. Les notes, en anglais, viennent de la section
 « Unreleased » de `CHANGELOG.md` et des messages de commit.
+
+### Signatures
+
+- **Mises à jour** : le secret GitHub `UPDATE_SIGNING_KEY` (clé privée Ed25519) signe la liste des
+  empreintes de chaque version. L'application contient la clé publique,
+  `crates/core/update-key.der`. Gardez une copie de la clé privée : si elle est perdue, les
+  versions déjà installées refuseront toutes les suivantes.
+- **macOS et Windows** : sans certificat de développeur, ces systèmes affichent un avertissement à
+  l'ouverture d'un installateur téléchargé. La release s'en sert dès que ces secrets existent :
+  - Apple : `APPLE_CERTIFICATE` (fichier .p12 en base64, avec les certificats « Developer ID
+    Application » et « Developer ID Installer »), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`,
+    `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` ;
+  - Windows (Azure Artifact Signing) : `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
+    `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`.
 
 ## Ligne de commande
 
@@ -79,7 +108,7 @@ Les écritures SNMP et HTTP demandent confirmation (`--yes` pour les scripts).
 - Un mot de passe SSH saisi dans l'interface n'est jamais enregistré. Il est transmis à `ssh` par
   son environnement, lisible seulement par votre compte.
 - La recherche de mises à jour interroge GitHub, sur demande ou au démarrage si vous l'activez.
-  Rien n'est téléchargé ni installé automatiquement.
+  Rien n'est téléchargé ni installé sans votre accord.
 - SNMP v2c n'est pas chiffré ; SNMP v3 n'est pas pris en charge.
 - Derrière un routeur ou dans un autre VLAN, le scan reste possible, mais UPnP et WS-Discovery ne
   passent pas et l'adresse MAC est souvent inconnue : l'identification y est moins précise.

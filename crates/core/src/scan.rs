@@ -238,6 +238,7 @@ pub async fn scan(options: ScanOptions, progress: Option<UnboundedSender<Progres
                     hardware: None,
                     ports,
                     last_seen: now,
+                    offline: false,
                 }
             }
         })

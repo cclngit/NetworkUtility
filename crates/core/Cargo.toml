@@ -9,6 +9,7 @@ repository.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+aws-lc-rs = "1"
 directories = "6.0.0"
 dns-lookup = "4"
 futures = "0.3.34"

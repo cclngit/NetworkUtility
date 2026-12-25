@@ -1,4 +1,7 @@
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
@@ -25,7 +28,7 @@ use netutil_core::{
     settings::Appearance,
     snmp::{self, Row, SetValue, SnmpTarget},
     ssh::{self, Auth, SshTarget, UnknownHost},
-    update::{self, Update},
+    update::{self, Installer, Update},
     wol,
 };
 use tokio::{runtime::Handle, sync::mpsc, task::AbortHandle};
@@ -90,6 +93,8 @@ pub struct NetApp {
     extra_ports: Entity<InputState>,
     default_user: Entity<InputState>,
     checking_update: bool,
+    /// Téléchargement ou installation d'une version, avec le texte du bouton.
+    updating: Option<SharedString>,
     output: Entity<TextareaState>,
     output_title: SharedString,
     scanning: Option<Progress>,
@@ -216,6 +221,7 @@ impl NetApp {
             extra_ports,
             default_user,
             checking_update: false,
+            updating: None,
             output,
             output_title: "Résultat".into(),
             scanning: None,
@@ -358,7 +364,7 @@ impl NetApp {
                 let count = result.as_ref().map_or(0, Vec::len);
                 let merged = result.and_then(|devices| {
                     Inventory::edit(|inventory| {
-                        inventory.merge(devices, &tested);
+                        inventory.record_scan(&network, devices, &tested);
                         Ok(())
                     })
                 });
@@ -373,6 +379,42 @@ impl NetApp {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Oublie tous les équipements, après confirmation, puis scanne à nouveau.
+    fn clear_and_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Une saisie invalide empêcherait le scan : ne rien effacer dans ce cas.
+        let network = match self.network.read(cx).value().parse::<IpRange>() {
+            Ok(range) => range,
+            Err(e) => return window.push_notification(Notification::error(e.to_string()), cx),
+        };
+        let question = format!(
+            "Tous les équipements seront oubliés, sur tous les réseaux, avec les noms et le matériel que \
+             vous avez saisis. {network} sera ensuite scanné. Cette action est définitive."
+        );
+        self.confirm(
+            "Tout effacer ?",
+            question,
+            "Tout effacer",
+            window,
+            cx,
+            |this, window, cx| {
+                if this.scanning.is_some() {
+                    return;
+                }
+                let cleared = Inventory::edit(|inventory| {
+                    inventory.devices.clear();
+                    Ok(())
+                });
+                match cleared {
+                    Ok((inventory, ())) => {
+                        this.show_inventory(inventory, cx);
+                        this.scan(window, cx);
+                    }
+                    Err(e) => window.push_notification(Notification::error(format!("{e:#}")), cx),
+                }
+            },
+        );
     }
 
     /// Lance le scan du réseau, ou arrête celui qui tourne.
@@ -781,19 +823,34 @@ impl NetApp {
 
     /// `quiet` : au démarrage, ne signale que l'existence d'une nouvelle version.
     fn check_updates(&mut self, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checking_update {
+        if self.checking_update || self.updating.is_some() {
             return;
         }
         self.checking_update = true;
         cx.notify();
-        let task = self.runtime.spawn(update::check());
+        let task = self.runtime.spawn(async {
+            let update = update::check().await?;
+            anyhow::Ok((update, update::installer().await))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             this.update_in(cx, |this, window, cx| {
                 this.checking_update = false;
                 cx.notify();
                 let note = match result {
-                    Ok(Update::Available { version, url }) => {
+                    Ok((Update::Available { version, .. }, Some(installer))) => {
+                        let question = format!(
+                            "Version {version} disponible, vous utilisez la {}. Elle sera téléchargée, sa \
+                             signature vérifiée, puis l'application se fermera pour l'installer.",
+                            update::CURRENT
+                        );
+                        this.confirm("Mise à jour disponible", question, "Mettre à jour", window, cx, {
+                            move |this, window, cx| this.install_update(installer, version.clone(), window, cx)
+                        });
+                        return;
+                    }
+                    // Programme lancé depuis une archive : rien à remplacer proprement.
+                    Ok((Update::Available { version, url }, None)) => {
                         let question = format!("Version {version} disponible, vous utilisez la {}.", update::CURRENT);
                         this.confirm("Mise à jour disponible", question, "Ouvrir la page", window, cx, {
                             move |_, _, cx| cx.open_url(&url)
@@ -801,11 +858,45 @@ impl NetApp {
                         return;
                     }
                     _ if quiet => return,
-                    Ok(Update::UpToDate) => Notification::success(format!("À jour (version {})", update::CURRENT)),
-                    Ok(Update::NoRelease) => Notification::info("Aucune version publiée pour l'instant"),
+                    Ok((Update::UpToDate, _)) => Notification::success(format!("À jour (version {})", update::CURRENT)),
+                    Ok((Update::NoRelease, _)) => Notification::info("Aucune version publiée pour l'instant"),
                     Err(e) => Notification::error(format!("{e:#}")),
                 };
                 window.push_notification(note, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn install_update(&mut self, installer: Installer, version: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.updating.is_some() {
+            return;
+        }
+        self.updating = Some("Téléchargement…".into());
+        cx.notify();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = self.runtime.spawn(async move {
+            let file = update::download(installer, &version, tx).await?;
+            update::install(installer, &file).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(percent) = rx.recv().await {
+                this.update(cx, |this, cx| {
+                    this.updating = Some(match percent {
+                        100 => "Installation…".into(),
+                        _ => format!("Téléchargement {percent} %").into(),
+                    });
+                    cx.notify();
+                })?;
+            }
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            this.update_in(cx, |this, window, cx| {
+                this.updating = None;
+                cx.notify();
+                match result {
+                    Ok(()) => cx.quit(),
+                    Err(e) => window.push_notification(Notification::error(format!("Mise à jour : {e:#}")), cx),
+                }
             })
         })
         .detach_and_log_err(cx);
@@ -911,7 +1002,7 @@ impl NetApp {
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .w(px(270.))
+                    .w(px(230.))
                     .child(Input::new(&self.network).aria_label("Réseau à scanner")),
             )
             .child(
@@ -921,22 +1012,31 @@ impl NetApp {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_scan(window, cx))),
             )
             .child(
+                Button::new("clear-scan")
+                    .label("Tout effacer et rescanner")
+                    .tooltip("Oublier tous les équipements, puis relancer un scan")
+                    .disabled(self.scanning.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_and_scan(window, cx))),
+            )
+            .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(status),
             )
             .child(
                 div()
-                    .w(px(240.))
+                    .w(px(180.))
                     .child(Input::new(&self.filter).cleanable(true).aria_label("Filtre")),
             )
             .child(
                 Button::new("updates")
-                    .label("Mises à jour")
-                    .tooltip("Vérifier si une nouvelle version existe")
-                    .loading(self.checking_update)
+                    .label(self.updating.clone().unwrap_or_else(|| "Mettre à jour".into()))
+                    .tooltip("Chercher et installer une nouvelle version")
+                    .loading(self.checking_update || self.updating.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.check_updates(false, window, cx))),
             )
             .child(
@@ -1036,6 +1136,7 @@ impl NetApp {
                 v_flex()
                     .gap_1()
                     .child(line("Type", Some(device.type_label())))
+                    .child(line("État", Some(device.status_text(now()))))
                     .child(line("Indice", device.clue.clone()))
                     .child(line("IP", device.ip.map(|ip| ip.to_string())))
                     .child(line("MAC", device.mac.map(|mac| mac.to_string())))
@@ -1339,6 +1440,11 @@ fn apply_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Secondes Unix.
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn copy(text: String, window: &mut Window, cx: &mut App) {
     if text.is_empty() {
         return;
@@ -1361,6 +1467,7 @@ fn summary(device: &Device) -> String {
     let mut lines = vec![
         format!("Nom : {}", device.label()),
         format!("Type : {}", device.type_label()),
+        format!("État : {}", device.status_text(now())),
     ];
     let mut add = |label: &str, value: Option<String>| {
         if let Some(value) = value {

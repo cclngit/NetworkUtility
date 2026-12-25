@@ -22,19 +22,23 @@ fi
 sed "s/@VERSION@/$version/" <<'NOTES'
 ## Downloads
 
-Each archive contains the desktop app and the `netutil` command-line tool, both
-with the version number in their names.
+Each installer sets up the desktop app and the `netutil` command-line tool together.
 
-| Platform | File |
+| Platform | Installer |
 | --- | --- |
-| macOS 11+ (Apple Silicon and Intel) | `netutil-@VERSION@-macos-universal.tar.gz` |
-| Windows x64 | `netutil-@VERSION@-windows-x64.zip` |
-| Windows Arm | `netutil-@VERSION@-windows-arm64.zip` |
-| Linux x64 | `netutil-@VERSION@-linux-x64.tar.gz` |
-| Linux Arm | `netutil-@VERSION@-linux-arm64.tar.gz` |
+| Windows x64 | `netutil-@VERSION@-windows-x64-setup.exe` |
+| Windows Arm | `netutil-@VERSION@-windows-arm64-setup.exe` |
+| macOS 11+ (Apple Silicon and Intel) | `netutil-@VERSION@-macos-universal.pkg` |
+| Debian, Ubuntu x64 | `netutil-@VERSION@-linux-x64.deb` |
+| Debian, Ubuntu Arm | `netutil-@VERSION@-linux-arm64.deb` |
+| Fedora, openSUSE x64 | `netutil-@VERSION@-linux-x64.rpm` |
+| Fedora, openSUSE Arm | `netutil-@VERSION@-linux-arm64.rpm` |
 
-Verify your download against `SHA256SUMS.txt`.
+The `.zip` and `.tar.gz` archives contain the same programs, to use without installing.
 
-The binaries are not signed with a developer certificate, so macOS and Windows show a warning the
-first time you open them.
+`SHA256SUMS.txt` lists the checksum of every file, and `SHA256SUMS.txt.sig` is its Ed25519
+signature. The app checks both before it installs an update.
+
+Unless this release was built with developer certificates, macOS and Windows show a warning the
+first time you open a downloaded installer.
 NOTES

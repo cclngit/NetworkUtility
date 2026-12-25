@@ -188,6 +188,9 @@ pub struct Device {
     pub hardware: Option<String>,
     /// Secondes Unix.
     pub last_seen: u64,
+    /// Absent du dernier scan de son réseau.
+    #[serde(default)]
+    pub offline: bool,
 }
 
 /// Désigne une fiche de l'inventaire ; voir `Inventory::position`.
@@ -236,6 +239,21 @@ impl Device {
         self.hostname = read.hostname.or(self.hostname.take());
     }
 
+    /// « Vu il y a 3 h », avec la mention « Hors ligne » s'il manquait au dernier scan. `now` : secondes Unix.
+    pub fn status_text(&self, now: u64) -> String {
+        let seen = match now.saturating_sub(self.last_seen) {
+            0..60 => "à l'instant".to_owned(),
+            s @ 60..3600 => format!("il y a {} min", s / 60),
+            s @ 3600..86400 => format!("il y a {} h", s / 3600),
+            s => format!("il y a {} j", s / 86400),
+        };
+        if self.offline {
+            format!("Hors ligne, vu {seen}")
+        } else {
+            format!("Vu {seen}")
+        }
+    }
+
     /// Logiciels reconnus, sans doublon.
     pub fn services_text(&self) -> String {
         let mut names: Vec<&str> = Vec::new();
@@ -271,6 +289,19 @@ mod tests {
         ] {
             assert!(bad.parse::<Mac>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn status() {
+        let json = r#"{"ip":"10.0.0.2","mac":null,"hostname":null,"name":null,"vendor":null,
+                       "kind":"unknown","ports":[],"last_seen":1000}"#;
+        // Un inventaire d'une ancienne version n'a pas ce champ.
+        let mut device: Device = serde_json::from_str(json).unwrap();
+        assert_eq!(device.status_text(1005), "Vu à l'instant");
+        assert_eq!(device.status_text(900), "Vu à l'instant");
+        device.offline = true;
+        assert_eq!(device.status_text(1000 + 7300), "Hors ligne, vu il y a 2 h");
+        assert_eq!(device.status_text(1000 + 3 * 86400), "Hors ligne, vu il y a 3 j");
     }
 
     #[test]

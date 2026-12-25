@@ -7,6 +7,13 @@ that section as release notes, then moves it under the new version number.
 
 ### Added
 
+- Installers for Windows (`.exe`), macOS (`.pkg`) and Linux (`.deb`, `.rpm`) that set up the desktop
+  app and the command-line tool together.
+- The update button downloads and installs the new version. Releases are signed, and an update whose
+  signature is not valid is refused.
+- Devices that leave the network are kept, grayed out at the bottom of the list, with the time they
+  were last seen.
+- A button to forget every device and scan again, after confirmation.
 - The network scan can be stopped, and the SSH port of a device can be chosen, in the desktop app.
 
 ### Fixed
@@ -18,6 +25,7 @@ that section as release notes, then moves it under the new version number.
 - The desktop app and the command line can no longer overwrite each other's inventory changes.
 - The SSH password is no longer sent to a jump host (`ProxyJump` or `ProxyCommand`).
 - On Windows, scanning all ports of a device that refuses connections takes seconds, not minutes.
+- The programs start on Windows PCs without the Visual C++ Redistributable.
 - An iPhone or iPad recognized only by its port is listed as a mobile device.
 - Invalid settings are no longer partly applied, and an unreadable settings file is kept aside.
 - The SNMP community and HTTP body are cleared when another device is selected.

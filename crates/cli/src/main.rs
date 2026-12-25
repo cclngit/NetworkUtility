@@ -211,7 +211,7 @@ async fn run(command: Cmd) -> Result<ExitCode> {
                     .into(),
             };
             eprintln!("Scan de {network}…");
-            let mut options = ScanOptions::new(network);
+            let mut options = ScanOptions::new(network.clone());
             options.timeout = Duration::from_millis(timeout.max(1));
             options.allow_public = allow_public;
             if !ports.is_empty() {
@@ -224,7 +224,7 @@ async fn run(command: Cmd) -> Result<ExitCode> {
             let devices = result?;
             let ips: Vec<_> = devices.iter().map(|d| d.ip).collect();
             let (inventory, ()) = Inventory::edit(|inv| {
-                inv.merge(devices, &tested);
+                inv.record_scan(&network, devices, &tested);
                 Ok(())
             })?;
             let seen = Inventory {
@@ -482,6 +482,7 @@ fn print_devices(inventory: &Inventory, json: bool) -> Result<()> {
             cut(d.name.clone().or(d.hostname.clone()).unwrap_or_else(|| "-".into()), 24),
             cut(d.vendor.clone().unwrap_or_else(|| "-".into()), 22),
             match d.services_text() {
+                _ if d.offline => "(hors ligne)".into(),
                 text if text.is_empty() => d.ports_text(),
                 text => format!("{text} · {}", d.ports_text()),
             },

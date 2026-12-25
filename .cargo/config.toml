@@ -1,0 +1,4 @@
+# Windows : le programme contient la bibliothèque C. Sinon, il ne démarre pas sur un PC où
+# « Visual C++ Redistributable » n'est pas installé.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
